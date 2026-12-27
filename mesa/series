@@ -63,3 +63,4 @@
 0065-ir3-postsched-Free-the-graph-of-a-block-with-the-blo.patch
 0066-ir3-legalize-Go-on-when-opt_jump-removed-a-block.patch
 0067-nir-copy_prop_vars-Skip-unrelated-arrays-at-barriers.patch
+0068-tu-autotune-Do-not-charge-pixel-bandwidth-for-UBWC-c.patch
