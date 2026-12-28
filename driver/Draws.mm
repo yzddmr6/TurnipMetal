@@ -233,11 +233,12 @@ void Draws::writeArguments(BoundArguments &bound, const StageInterface &function
 
 void Draws::bindVertexBuffers(const VertexBuffers &wanted) {
     if (!wanted.used) return;
-    adreno::Memory buffers[31] = {};
-    VkDeviceSize strides[31] = {};
+    adreno::Memory buffers[32] = {};
+    VkDeviceSize strides[32] = {};
     forEachBit(wanted.used, [&](unsigned i) {
-        const BoundBuffer &bound = _vertex->buffer(i);
-        buffers[i] = {bound.address(), bound.bytes()};
+        const BoundBuffer &bound = _vertex->buffer(wanted.shifted ? wanted.sources[i] : i);
+        const uint64_t shift = wanted.shifted ? wanted.offsets[i] : 0, address = bound.address(), bytes = bound.bytes();
+        buffers[i] = address && bytes > shift ? adreno::Memory{address + shift, bytes - shift} : adreno::Memory{};
         strides[i] = wanted.dynamicStrides >> i & 1 ? bound.stride : wanted.strides[i];
         if (bound.memory) use(bound.memory, bit(UnitVertex), false);
     });
