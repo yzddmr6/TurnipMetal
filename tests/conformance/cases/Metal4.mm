@@ -1022,7 +1022,9 @@ CASE("metal4.drawables") {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = NO;
     layer.drawableSize = CGSizeMake(64, 64);
-    [metal4().queue addResidencySet:layer.residencySet];
+    id<MTLResidencySet> set = layer.residencySet;
+    require(set, @"the layer has no residency set");
+    [metal4().queue addResidencySet:set];
     id<MTLRenderPipelineState> state = made(render4(library(tiles), MTLPixelFormatBGRA8Unorm));
     std::vector<Color> colors = tileColors();
     for (Color &one : colors) one = {one[0] / 255, one[1] / 255, 1, 1};
@@ -1033,6 +1035,7 @@ CASE("metal4.drawables") {
         @autoreleasepool {
             id<CAMetalDrawable> drawable = [layer nextDrawable];
             require(drawable, @"no drawable for frame %d", frame);
+            require([set containsAllocation:drawable.texture], @"the layer's set lacks the drawable of frame %d", frame);
             memset(out.contents, 0, out.length);
             [metal4().queue waitForDrawable:drawable];
             run(^(id<MTL4CommandBuffer> commands) {

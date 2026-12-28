@@ -5,6 +5,7 @@
 #import "Texture.h"
 
 #include <algorithm>
+#include <dlfcn.h>
 #include <stdlib.h>
 
 namespace {
@@ -53,6 +54,15 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
     };
 }
 
+// CAMetalLayer has a residency set only where the device says it is of the family Apple6, though Metal 4 is what brings the sets and this
+// device has them. In macOS 27.3.1 nothing else in QuartzCore asks for that family. Everybody else is told that the device is not of it,
+// and so is the compositor, whose picture goes straight to the display controller.
+bool asksForLayerSets(const void *caller) {
+    Dl_info image;
+    return dladdr(caller, &image) && !strcmp(image.dli_fname, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore") &&
+           strcmp(getprogname(), "WindowServer") != 0;
+}
+
 }  // namespace
 
 @implementation AdrenoDevice (Capabilities)
@@ -60,7 +70,10 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)featureProfile { return macFeatureProfile; }
 - (void)initLimits { *const_cast<MTLDeviceLimits *>(self.limits) = limitsFor(_gpu); }
 
-- (BOOL)supportsFamily:(MTLGPUFamily)family { return std::ranges::find(families, family) != std::end(families); }
+- (BOOL)supportsFamily:(MTLGPUFamily)family {
+    if (family == MTLGPUFamilyApple6) return asksForLayerSets(__builtin_return_address(0));
+    return std::ranges::find(families, family) != std::end(families);
+}
 
 - (BOOL)supportsFeatureSet:(NSUInteger)set {
     // MTLFeatureSet_iOS_GPUFamily1_v1 to iOS_GPUFamily5_v1 are Apple families at a system version; 10000 up are the Mac's.

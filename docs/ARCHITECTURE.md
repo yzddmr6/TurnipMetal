@@ -74,7 +74,7 @@ None of these is a fault in one function; they come from the structure. So inste
 1. **One owner for each fact.** Only the kernel decides when memory can be reclaimed; only one header defines the state that affects machine code; there is one table of what the device supports.
 2. **Do not write what the system or upstream has.** State machines, reflection and caching belong to Metal.framework, shader parsing to LLVM, and the details of Adreno hardware to Mesa. This project writes only the layer missing between them.
 3. **Refuse what cannot be done.** A query for an unsupported feature answers no; if the feature is reached all the same, that command buffer ends with an error naming the method. There is no silent downgrade and no empty implementation.
-4. **One path.** No runtime switches in user space, and no branches by model or application name. The one exception is the compositor, WindowServer: its picture goes straight to the display controller, so it uses compressed frames and no extended-range formats, and every other process the reverse. A given symptom can only come from one piece of code.
+4. **One path.** No runtime switches in user space, and no branches by model or application name. The one exception is the compositor, WindowServer: its picture goes straight to the display controller, so it uses compressed frames and no extended-range formats, and every other process the reverse. One answer goes by who asks: QuartzCore, outside of the compositor, is told that the device is of the family Apple 6, because `CAMetalLayer` has no `residencySet` otherwise. A given symptom can only come from one piece of code.
 5. **Data first, then the decision.** What each trade-off rests on is given below where it applies.
 
 ## Structure
@@ -279,7 +279,7 @@ Whether something is supported can be asked of the device. What it lacks fails w
 - GPU counters other than timestamps where a pass begins and ends, and the counters of accesses to sparse textures;
 - an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's.
 
-The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 4.
+The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 4; only QuartzCore is told Apple 6 as well, see [Design principles](#design-principles).
 
 ## Sources and thanks
 
