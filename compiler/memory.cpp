@@ -463,7 +463,7 @@ void separateAddressed(nir_shader *shader, nir_function_impl *impl) {
 bool retryFloatAtomics(nir_builder *b, nir_intrinsic_instr *atomic, void *) {
     if (atomic->intrinsic != nir_intrinsic_deref_atomic || nir_atomic_op_type(nir_intrinsic_atomic_op(atomic)) != nir_type_float) return false;
     b->cursor = nir_before_instr(&atomic->instr);
-    b->fp_math_ctrl = nir_fp_exact;
+    b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
     auto *cell = nir_src_as_deref(atomic->src[0]);
     const auto access = nir_intrinsic_access(atomic);
     auto *seen = nir_local_variable_create(b->impl, glsl_float_type(), "seen");

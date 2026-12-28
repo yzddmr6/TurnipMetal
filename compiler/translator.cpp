@@ -439,6 +439,67 @@ Value Translator::instruction(const llvm::Instruction &i) {
     return v;
 }
 
+Value Translator::emitAtomicRMW(const llvm::AtomicRMWInst &r) {
+    using R = llvm::AtomicRMWInst;
+    const unsigned space = r.getPointerAddressSpace();
+    if (space != Device && space != Threadgroup) throw Refusal("An atomicrmw in address space " + std::to_string(space) + " is not supported");
+    if (r.getSyncScopeID() != llvm::SyncScope::System) throw Refusal("An atomicrmw with a non-system syncscope is not supported");
+    const auto order = r.getOrdering();
+    if (!llvm::isStrongerThanUnordered(order)) throw Refusal("An atomicrmw needs at least monotonic ordering");
+
+    auto *t = r.getType();
+    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(space == Device && t->isIntegerTy(64)))
+        throw Refusal("An atomicrmw needs i32, float or a device i64");
+    if (t->isIntegerTy(64) && (r.getOperation() == R::Min || r.getOperation() == R::Max))
+        throw Refusal("An i64 atomicrmw signed min/max is not supported");
+    const unsigned bits = t->getScalarSizeInBits();
+    if (r.getAlign().value() < bits / 8) throw Refusal("An atomicrmw needs natural alignment");
+
+    nir_atomic_op op;
+    nir_def *x = def(r.getValOperand());
+    switch (r.getOperation()) {
+    case R::Xchg:
+        if (t->isFloatTy()) throw Refusal("A floating-point atomicrmw xchg is not supported");
+        op = nir_atomic_op_xchg;
+        break;
+    case R::Add: op = nir_atomic_op_iadd; break;
+    case R::Sub: x = nir_ineg(&b, x); op = nir_atomic_op_iadd; break;
+    case R::And: op = nir_atomic_op_iand; break;
+    case R::Or: op = nir_atomic_op_ior; break;
+    case R::Xor: op = nir_atomic_op_ixor; break;
+    case R::Min: op = nir_atomic_op_imin; break;
+    case R::Max: op = nir_atomic_op_imax; break;
+    case R::UMin: op = nir_atomic_op_umin; break;
+    case R::UMax: op = nir_atomic_op_umax; break;
+    case R::FAdd: op = nir_atomic_op_fadd; break;
+    case R::FSub: x = nir_fneg(&b, x); op = nir_atomic_op_fadd; break;
+    case R::FMin: op = nir_atomic_op_fmin; break;
+    case R::FMax: op = nir_atomic_op_fmax; break;
+    default: throw Refusal("The atomicrmw operation is not supported");
+    }
+
+    auto *cell = deref(r.getPointerOperand(), t, r.getAlign().value());
+    const auto memory = cell->modes;
+    mesa_scope scope;
+    if (memory == nir_var_mem_shared)
+        scope = SCOPE_WORKGROUP;
+    else if (memory == nir_var_mem_global)
+        scope = SCOPE_DEVICE;
+    else
+        throw Refusal("An atomicrmw through a pointer to unsupported memory is not supported");
+    const auto flags = gl_access_qualifier(ACCESS_COHERENT | ACCESS_ATOMIC | (r.isVolatile() ? ACCESS_VOLATILE : 0));
+    auto change = [&] { return nir_deref_atomic(&b, bits, &cell->def, x, .access = flags, .atomic_op = op); };
+    auto barrier = [&](nir_memory_semantics semantics) {
+        nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = scope, .memory_semantics = semantics, .memory_modes = memory);
+    };
+    if (llvm::isReleaseOrStronger(order)) barrier(NIR_MEMORY_RELEASE);
+    // Helper invocations cannot complete the compare-exchange loops of retryFloatAtomics and IR3's 64-bit lowering.
+    const bool guard = shader->info.stage == MESA_SHADER_FRAGMENT && (bits == 64 || t->isFloatTy());
+    nir_def *old = guard ? choose(nir_inot(&b, nir_is_helper_invocation(&b, 1)), change, nir_imm_zero(&b, 1, bits)) : change();
+    if (llvm::isAcquireOrStronger(order)) barrier(NIR_MEMORY_ACQUIRE);
+    return {old};
+}
+
 Value Translator::emit(const llvm::Instruction &i) {
     using I = llvm::Instruction;
     auto x = [&](unsigned n) {
@@ -532,6 +593,7 @@ Value Translator::emit(const llvm::Instruction &i) {
         return {&nir_build_deref_var(&b, nir_local_variable_create(impl, g, "private"))->def};
     }
     case I::GetElementPtr: return {address(cast<llvm::GEPOperator>(i))};
+    case I::AtomicRMW: return emitAtomicRMW(cast<llvm::AtomicRMWInst>(i));
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
         if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};

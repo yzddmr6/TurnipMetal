@@ -46,6 +46,64 @@ extern "C" __attribute__((visibility("default"))) int64_t meshStep(bool draws, v
     return write({b.shader}, nir, capacity);
 }
 
+// Checks the atomic lowering contract in serialized NIR. This is intentionally kept in the
+// compiler test shim so Python tests can inspect the exact intrinsic emitted by Translator.
+extern "C" __attribute__((visibility("default"))) int64_t inspectAtomicNIR(const void *bytes, size_t size, unsigned bits, bool shared, bool volatileAccess, unsigned barrierScope, unsigned barrierSemantics, char error[512]) try {
+    static const nir_shader_compiler_options options{};
+    const auto *at = static_cast<const uint8_t *>(bytes), *end = at + size;
+    bool found = false, barrierFound = false;
+    for (; at < end;) {
+        uint64_t length;
+        memcpy(&length, at, sizeof length);
+        if (length > size_t(end - at) - sizeof length) throw compiler::Refusal("bad serialized NIR");
+        blob_reader reader;
+        blob_reader_init(&reader, at + sizeof length, length);
+        nir_shader *shader = nir_deserialize(nullptr, &options, &reader);
+        nir_foreach_function_impl(impl, shader) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            auto *atomic = nir_instr_as_intrinsic(instr);
+            if (atomic->intrinsic == nir_intrinsic_barrier && barrierScope) {
+                const auto semantics = nir_intrinsic_memory_semantics(atomic);
+                if (nir_intrinsic_memory_scope(atomic) != barrierScope || semantics == 0 ||
+                    nir_intrinsic_memory_modes(atomic) != (shared ? nir_var_mem_shared : nir_var_mem_global))
+                    throw compiler::Refusal("atomic ordering barrier has the wrong scope or no memory semantics");
+                if (barrierSemantics && semantics == barrierSemantics) barrierFound = true;
+            }
+            nir_variable_mode mode;
+            switch (atomic->intrinsic) {
+            case nir_intrinsic_deref_atomic:
+                mode = nir_src_as_deref(atomic->src[0])->modes;
+                break;
+            case nir_intrinsic_shared_atomic:
+                mode = nir_var_mem_shared;
+                break;
+            case nir_intrinsic_global_atomic:
+                mode = nir_var_mem_global;
+                break;
+            default:
+                continue;
+            }
+            const auto expectedMode = atomic->intrinsic == nir_intrinsic_shared_atomic ? nir_var_mem_shared :
+                                      atomic->intrinsic == nir_intrinsic_global_atomic ? nir_var_mem_global :
+                                      (shared ? nir_var_mem_shared : nir_var_mem_global);
+            const bool modeMatches = mode == expectedMode;
+            if (atomic->def.bit_size != bits || !modeMatches ||
+                !(nir_intrinsic_access(atomic) & (ACCESS_COHERENT | ACCESS_ATOMIC)) ||
+                bool(nir_intrinsic_access(atomic) & ACCESS_VOLATILE) != volatileAccess)
+                throw compiler::Refusal("atomic NIR structure does not match the expected contract");
+            found = true;
+        }
+        ralloc_free(shader);
+        at += sizeof length + length;
+    }
+    if (!found) throw compiler::Refusal("serialized NIR has no deref_atomic");
+    if (barrierSemantics && !barrierFound) throw compiler::Refusal("serialized NIR has no matching ordering barrier");
+    return 0;
+} catch (const std::exception &e) {
+    snprintf(error, 512, "%s", e.what());
+    return -1;
+}
+
 // Returns the NIR's size, or -1 with a sentence in error.
 extern "C" __attribute__((visibility("default"))) int64_t translate(const void *bitcode, size_t size, const void *libraries, size_t libraryBytes, const shader::CompileKey *key, shader::CompiledStage *stage, void *nir, size_t capacity, char error[512]) try {
     static compiler::CodeGenerator generator;

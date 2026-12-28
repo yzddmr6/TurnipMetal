@@ -171,6 +171,7 @@ private:
     Value invoke(const llvm::CallInst &);
     Value instruction(const llvm::Instruction &);
     Value emit(const llvm::Instruction &);
+    Value emitAtomicRMW(const llvm::AtomicRMWInst &);
     void branch(const llvm::Instruction *terminator, std::unordered_map<const llvm::BasicBlock *, nir_block *> &, nir_block *after);
     nir_def *compare(const llvm::CmpInst &, nir_def *x, nir_def *y);
     Value select(nir_def *condition, const Value &, const Value &, llvm::Type *);

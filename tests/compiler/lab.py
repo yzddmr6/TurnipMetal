@@ -52,6 +52,8 @@ BUILD = Path(os.environ['METAL_COMPILER_LAB'])
 _compiler = c.CDLL(str(BUILD / 'compiler.so'), os.RTLD_LOCAL | os.RTLD_NOW)
 _compiler.translate.argtypes = [c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.POINTER(CompileKey), c.POINTER(CompiledStage), c.c_void_p, c.c_size_t, c.c_char_p]
 _compiler.translate.restype = _compiler.meshStep.restype = c.c_int64
+_compiler.inspectAtomicNIR.argtypes = [c.c_char_p, c.c_size_t, c.c_uint, c.c_bool, c.c_bool, c.c_uint, c.c_uint, c.c_char_p]
+_compiler.inspectAtomicNIR.restype = c.c_int64
 _nir = c.create_string_buffer(64 << 20)
 _gpu = None
 
@@ -68,6 +70,12 @@ def compile(bitcode, stage, samples=None, amplification=1, threads=(0, 0, 0), te
     if size < 0:
         raise Refused(error.value.decode())
     return _nir.raw[:size], header
+
+
+def inspect_atomic(nir, bits, shared=False, volatile=False, barrier_scope=0, barrier_semantics=0):
+    error = c.create_string_buffer(512)
+    if _compiler.inspectAtomicNIR(nir, len(nir), bits, shared, volatile, barrier_scope, barrier_semantics, error) < 0:
+        raise Refused(error.value.decode())
 
 
 def mesh_step(draws):
