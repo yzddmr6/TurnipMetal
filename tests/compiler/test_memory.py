@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Memory reached by other types than its own: what clears, moves and pointers make of it."""
+import itertools
 from pathlib import Path
 import re
 import struct
+import time
 import unittest
 
 import air
@@ -515,6 +517,58 @@ store i32 {n}, ptr %p{n}
 store i32 %v{n}, ptr addrspace(1) %o{n}
 ''' for n in range(8))
         self.assertEqual(1, len({compile(source)[0] for _ in range(8)}))
+
+
+class Addresses(unittest.TestCase):
+    def shader(self, loops, values, sums, shift, out_of_loops=True):
+        """Loops one after the other, of %w turns: each hands every value to the one before it, and the last gets four times the first. They
+        start with %a, which is a multiple of four when shift is 2. Then sums of the first value, or of %a, that are made multiples of four,
+        with a multiplication after each."""
+        text, before, held = f'%w = load i32, ptr addrspace(1) %b\n%a = shl i32 %w, {shift}\nbr label %loop0\n', '%0', ['%a'] * values
+        for l in range(loops):
+            now = [f'%x{l}.{k}' for k in range(values)]
+            text += f'loop{l}:\n%n{l} = phi i32 [ 0, {before} ], [ %m{l}, %turn{l} ]\n'
+            text += ''.join(f'{x} = phi i32 [ {was}, {before} ], [ {then}, %turn{l} ]\n' for x, was, then in zip(now, held, [*now[1:], f'%y{l}']))
+            text += f'''%c{l} = icmp ult i32 %n{l}, %w
+br i1 %c{l}, label %turn{l}, label %loop{l + 1}
+turn{l}:
+%m{l} = add i32 %n{l}, 1
+%y{l} = shl i32 {now[0]}, 2
+br label %loop{l}
+'''
+            before, held = f'%loop{l}', now
+        text, last = text + f'loop{loops}:\n', held[0]
+        for n in range(sums):
+            text += f'''%p{n} = add i32 {held[0] if out_of_loops else '%a'}, {4 * n + 3}
+%q{n} = and i32 %p{n}, -4
+%r{n} = mul i32 {last}, 4
+%s{n} = xor i32 %r{n}, %q{n}
+'''
+            last = f'%s{n}'
+        return text + f'store i32 {last}, ptr addrspace(1) %b\n'
+
+    def test_out_of_loops(self):
+        """The sums need no mask when the first value is a multiple of four, and need it otherwise."""
+        for turns, shift in itertools.product((0, 1, 7), (0, 2)):
+            with self.subTest(turns=turns, shift=shift):
+                x = [turns << shift] * 5
+                for _ in range(3 * turns):
+                    x = [*x[1:], x[0] << 2]
+                want = x[0]
+                for n in range(6):
+                    want = 4 * want ^ (x[0] + 4 * n + 3 & -4)
+                self.assertEqual([want], run(self.shader(3, 5, 6, shift), [turns]))
+
+    def test_out_of_loops_compile_as_fast_as_others(self):
+        """Mesa's nir_opt_algebraic went through all the loops again for each sum, as each replacement made it forget them."""
+        took = []
+        for out_of_loops in (False, True):
+            # Zero in the end: with nothing left for the back end, its time does not hide the difference.
+            body = self.shader(60, 60, 1000, 2, out_of_loops).replace('store i32 %s999', '%zero = and i32 %s999, 0\nstore i32 %zero')
+            start = time.process_time()
+            compile(body)
+            took.append(time.process_time() - start)
+        self.assertLess(took[1], 2 * took[0])
 
 
 class ThreadLocals(unittest.TestCase):
