@@ -56,3 +56,4 @@
 0058-nir-copy_prop_vars-Free-the-copies-of-a-branch-with-.patch
 0059-nir-copy_prop_vars-Clone-only-what-a-write-can-reach.patch
 0062-ir3-spill-Set-the-flags-of-values-within-a-live-in.patch
+0063-ir3-spill-Free-what-a-block-recorded-with-its-last-s.patch
