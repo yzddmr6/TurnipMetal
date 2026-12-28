@@ -55,3 +55,4 @@
 0057-tu-Skip-the-copy-for-empty-shader-binaries.patch
 0058-nir-copy_prop_vars-Free-the-copies-of-a-branch-with-.patch
 0059-nir-copy_prop_vars-Clone-only-what-a-write-can-reach.patch
+0061-nir-range_analysis-Stop-at-phis-whose-result-is-know.patch
