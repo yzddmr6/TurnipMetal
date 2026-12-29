@@ -4,6 +4,7 @@
 #include "../backend/adreno.h"
 
 #include <atomic>
+#include <dispatch/dispatch.h>
 #include <functional>
 #include <memory>
 #include <mutex>

@@ -30,7 +30,7 @@ bool MeshMemory::make(Upkeep &upkeep) {
         heaps().pop_back();
     }
     os_unfair_lock_unlock(&heapLock);
-    if (!_memory.address && !adreno::allocate(_device->_gpu, _bytes, 4096, adreno::Storage::Private, &_memory)) return false;
+    if (!_memory.address && !adreno::allocate(_device->_gpu, _bytes, 4096, adreno::Storage::Private, &_memory, false)) return false;
     const shader::MeshHeap heap = {_memory.address, uint32_t(_bytes / shader::meshUnitBytes), 0};
     _heap = upkeep.copy(&heap, sizeof heap);
     return true;

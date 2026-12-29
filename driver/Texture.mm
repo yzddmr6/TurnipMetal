@@ -282,6 +282,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
                            alignment:_imageSize.align
                              options:_options
                              tracked:isTracked(_options)
+                           cacheable:true
                               device:device];
     return _memory && [self bindAtOffset:0] ? self : nil;
 }
@@ -366,6 +367,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
                            alignment:_imageSize.align
                              options:MTLResourceStorageModePrivate
                              tracked:true
+                           cacheable:true
                               device:_device];
     return _memory && [self bindAtOffset:0];
 }

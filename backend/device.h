@@ -48,6 +48,26 @@ struct Block {
     util_vma_heap ranges;                              // of GPU addresses
 };
 
+struct WholeBlock {
+    Allocation whole;                                  // capacity-sized, with no cache back-pointer
+    Storage storage;
+    uint32_t memoryTypeIndex;
+    std::atomic<bool> purgeable{false};                // sticky even after a return to Keep
+    std::chrono::steady_clock::time_point idleSince{};
+};
+
+struct WholeCache {
+    static constexpr VkDeviceSize budget = 64 << 20;
+    // Whole allocations range from 64 KiB through 32 MiB and share this budget.
+    static constexpr std::chrono::seconds idle{2};
+    struct Pending { uint64_t job; WholeBlock *block; };
+    std::mutex mutex;
+    std::deque<WholeBlock *> idleBlocks;               // oldest first
+    std::deque<Pending> pending;                       // safe only after the job is done
+    VkDeviceSize pendingBytes = 0;
+    VkDeviceSize idleBytes = 0;
+};
+
 struct Pool {
     std::mutex mutex;
     std::vector<Block *> blocks;
@@ -77,6 +97,7 @@ struct State : Device {
 
     Heap heap;
     Pool writeCombined, cached;
+    WholeCache wholeCache;
     std::mutex commandsMutex;
     VkCommandPool commands;
     std::mutex submitting;

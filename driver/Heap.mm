@@ -39,7 +39,7 @@ struct Range {
     _lock = OS_UNFAIR_LOCK_INIT;
     const MTLResourceOptions options = descriptor.resourceOptions;
     constexpr NSUInteger alignment = 4096;             // the most an image asks for
-    _memory = [AdrenoMemory allocate:_size alignment:alignment options:options tracked:isTracked(options, false) device:device];
+    _memory = [AdrenoMemory allocate:_size alignment:alignment options:options tracked:isTracked(options, false) cacheable:false device:device];
     if (!_memory) return nil;
     if (sparse)
         for (NSUInteger tile = _size / bytesOf(_page); tile--;) _freeTiles.push_back(uint32_t(tile));

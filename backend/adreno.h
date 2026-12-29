@@ -4,6 +4,7 @@
 #pragma once
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
+#include <chrono>
 #include <span>
 #include <vector>
 #include "../shader_abi.h"
@@ -35,17 +36,19 @@ Device *open(io_service_t accelerator);
 enum class Storage : uint8_t { Private, Shared, Cached, Memoryless, Sparse };
 
 struct Block;                                          // memory that small allocations share
+struct WholeBlock;                                     // one cached whole BO
 
 struct Allocation {
     VkDeviceMemory memory;
     VkDeviceSize offset, bytes;
     uint64_t address;
     void *contents;                                    // only of Shared, Cached and importPages
-    Block *block;                                      // null for an allocation with its own memory
+    Block *block;                                      // non-null for a VMA sub-allocation
+    WholeBlock *whole;                                 // non-null for a cached whole BO
 };
 
-// Zeroed. Small requests share memory; large ones have their own. free may be called while the GPU still uses the memory.
-bool allocate(Device *, VkDeviceSize bytes, VkDeviceSize alignment, Storage, Allocation *);
+// Shared and Cached are zeroed. Small requests share memory; large ones have their own. The GPU may still use it at free.
+bool allocate(Device *, VkDeviceSize bytes, VkDeviceSize alignment, Storage, Allocation *, bool cacheable = true);
 // KERN_SUCCESS, or why the kernel refused.
 kern_return_t importSurface(Device *, uint32_t surfaceID, Allocation *);
 kern_return_t importPages(Device *, void *pages, VkDeviceSize bytes, Allocation *);
@@ -55,6 +58,8 @@ enum class Purgeable : uint8_t { Keep, Volatile, Empty };
 // Not for imports.
 Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 bool givePages(Device *, const Allocation &);          // to Memoryless, for what is no attachment; false without memory for them
+void trim(Device *, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+void drain(Device *);
 
 // ---- the heap of shader_abi.h
 

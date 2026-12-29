@@ -16,6 +16,7 @@
                                         alignment:bufferAlignment
                                           options:options
                                           tracked:isTracked(options)
+                                        cacheable:true
                                            device:device];
     if (!memory) return nil;
     self = [self initInHeapOf:device memory:memory length:length options:options];

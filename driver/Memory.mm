@@ -40,9 +40,10 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
                alignment:(NSUInteger)alignment
                  options:(MTLResourceOptions)options
                  tracked:(bool)tracked
+               cacheable:(bool)cacheable
                   device:(AdrenoDevice *)device {
     AdrenoMemory *memory = [[self alloc] initWithDevice:device tracked:tracked];
-    if (!adreno::allocate(device->_gpu, bytes, alignment, storageFor(options, device->_gpu->limits), &memory->_allocation)) {
+    if (!adreno::allocate(device->_gpu, bytes, alignment, storageFor(options, device->_gpu->limits), &memory->_allocation, cacheable)) {
         logRefusal([NSString stringWithFormat:@"%lu bytes of memory, with %llu in use", bytes, device->_allocatedBytes.load()]);
         return nil;
     }

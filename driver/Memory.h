@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
                         alignment:(NSUInteger)alignment
                           options:(MTLResourceOptions)options
                           tracked:(bool)tracked
+                        cacheable:(bool)cacheable
                            device:(AdrenoDevice *)device;
 + (nullable instancetype)allocateAddresses:(NSUInteger)bytes tracked:(bool)tracked device:(AdrenoDevice *)device;
 + (instancetype)noneYetOn:(AdrenoDevice *)device;      // of a memoryless texture, until a pass uses it

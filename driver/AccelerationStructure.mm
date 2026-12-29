@@ -9,7 +9,7 @@
 - (instancetype)initWithDevice:(AdrenoDevice *)device size:(NSUInteger)size {
     if (!size) return nil;
     const MTLResourceOptions options = MTLResourceStorageModePrivate;
-    AdrenoMemory *memory = [AdrenoMemory allocate:size alignment:adreno::structureAlignment options:options tracked:true device:device];
+    AdrenoMemory *memory = [AdrenoMemory allocate:size alignment:adreno::structureAlignment options:options tracked:true cacheable:true device:device];
     if (!memory) return nil;
     self = [self initInHeapOf:device memory:memory size:size options:options];
     [self bindAtOffset:0];

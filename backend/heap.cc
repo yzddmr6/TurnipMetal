@@ -24,7 +24,7 @@ static bool grow(Device *d, uint32_t needed) {
     Heap &heap = state(d).heap;
     const uint32_t capacity = std::max(std::bit_ceil(needed), firstCapacity);
     Allocation bigger;
-    if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, Storage::Shared, &bigger))
+    if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, Storage::Shared, &bigger, false))
         return false;
     const Allocation old = heap.memory;
     if (heap.capacity)

@@ -3,6 +3,8 @@
 // streams tell the GPU.
 #include <algorithm>
 #include <array>
+#include <barrier>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +66,16 @@ static uint64_t run(Queue *queue, VkCommandBuffer buffer) {
 static bool zeroed(const Allocation &a) {
     const char *bytes = static_cast<const char *>(a.contents);
     return std::all_of(bytes, bytes + a.bytes, [](char c) { return !c; });
+}
+
+static void wholeBoReuseProbe() {
+    const unsigned before = fake::calls[GpuMethodBoCreate];
+    Allocation first = allocation(65537);
+    memset(first.contents, 0x7f, first.bytes);
+    free(device, first);
+    Allocation next = allocation(128 << 10);
+    CHECK(fake::calls[GpuMethodBoCreate] == before + 1 && next.address == first.address && zeroed(next));
+    free(device, next);
 }
 
 static void smallAllocationsShareMemory() {
@@ -140,13 +152,169 @@ static void largeAllocationsAreTheKernels(Queue *queue) {
     fake::budget = UINT64_MAX;
 }
 
+static void wholeBoBuckets() {
+    drain(device);
+    const Allocation small = allocation(32 << 10);
+    CHECK(small.block && !small.whole);
+    free(device, small);
+    for (unsigned size : {64 << 10, 256 << 10, 1 << 20, 16 << 20, 32 << 20}) {
+        const unsigned before = fake::calls[GpuMethodBoCreate];
+        for (Storage storage : {Storage::Shared, Storage::Cached, Storage::Private}) {
+            const Allocation a = allocation(size / 2 + 1, storage, 64 << 10);
+            CHECK(!a.block && a.whole && a.bytes == size / 2 + 1 && fake::find(a.address)->bytes == size);
+            CHECK(bool(a.contents) == (storage != Storage::Private));
+            free(device, a);
+            const Allocation b = allocation(size, storage);
+            CHECK(b.address == a.address && b.bytes == size);
+            if (b.contents) memset(b.contents, 0x7f, size);
+            free(device, b);
+            const Allocation c = allocation(size, storage);
+            CHECK(c.address == a.address && (!c.contents || zeroed(c)));
+            free(device, c);
+        }
+        CHECK(fake::calls[GpuMethodBoCreate] == before + 3);
+        drain(device);
+    }
+
+    const VkDeviceSize ubwc = (16 << 20) + (80 << 10);
+    const unsigned before = fake::calls[GpuMethodBoCreate];
+    const Allocation image = allocation(ubwc, Storage::Private);
+    CHECK(image.whole && image.bytes == 16859136 && fake::find(image.address)->bytes == (32ull << 20));
+    free(device, image);
+    CHECK(fake::calls[GpuMethodBoCreate] == before + 1);
+    drain(device);
+}
+
+static void wholeBoBypasses() {
+    auto bypass = [](VkDeviceSize bytes, Storage storage, VkDeviceSize alignment, bool cacheable = true) {
+        Allocation a;
+        CHECK(allocate(device, bytes, alignment, storage, &a, cacheable));
+        CHECK(!a.whole && !a.block);
+        free(device, a);
+        CHECK(!fake::find(a.address));
+    };
+    const Allocation below = allocation((16 << 20) + 1, Storage::Private, 16);
+    CHECK(below.whole && fake::find(below.address)->bytes == (32ull << 20));
+    free(device, below);
+    drain(device);
+    bypass((32 << 20) + 1, Storage::Private, 16);
+    for (unsigned alignment : {0, 96, 128 << 10})
+        bypass(64 << 10, Storage::Shared, alignment);
+    bypass(64 << 10, Storage::Memoryless, 4096);
+    bypass(64 << 10, Storage::Sparse, pageBytes);
+    bypass(64 << 10, Storage::Cached, 4096, false);
+    for (Purgeable state : {Purgeable::Volatile, Purgeable::Empty}) {
+        for (bool restore : {false, true}) {
+            const Allocation a = allocation(256 << 10, Storage::Private);
+            CHECK(setPurgeable(device, a, state) == Purgeable::Keep);
+            if (restore) CHECK(setPurgeable(device, a, Purgeable::Keep) == state);
+            free(device, a);
+            CHECK(!fake::find(a.address));
+        }
+    }
+}
+
+static void wholeBoWaitsForGpu(Queue *queue) {
+    fake::finishAtOnce(false);
+    const Allocation inFlight = allocation(64 << 10, Storage::Private);
+    VkCommandBuffer buffer = commands();
+    CHECK(run(queue, buffer));
+    free(device, inFlight);
+    drain(device);
+    CHECK(fake::find(inFlight.address) && !fake::find(inFlight.address)->closed);
+    const Allocation whileBusy = allocation(64 << 10, Storage::Private);
+    CHECK(whileBusy.address != inFlight.address);
+    fake::finish(1);
+    const Allocation afterFinish = allocation(64 << 10, Storage::Private);
+    CHECK(afterFinish.address == inFlight.address);
+    free(device, afterFinish);
+    free(device, whileBusy);
+    recycle(device, buffer);
+    fake::finishAtOnce(true);
+    drain(device);
+    CHECK(!fake::find(inFlight.address) && !fake::find(whileBusy.address));
+}
+
+static void wholeBoPendingBudget(Queue *queue) {
+    for (const VkDeviceSize size : {32ull << 20, 16ull << 20}) {
+        fake::finishAtOnce(false);
+        drain(device);
+        const unsigned closed = fake::calls[GpuMethodClose];
+        std::vector<Allocation> blocks;
+        const int count = size == (32ull << 20) ? 3 : 5;
+        for (int i = 0; i < count; i++)
+            blocks.push_back(allocation(size, Storage::Private));
+        VkCommandBuffer buffer = commands();
+        CHECK(run(queue, buffer));
+        for (const Allocation &one : blocks)
+            free(device, one);
+        CHECK(state(device).wholeCache.pendingBytes + state(device).wholeCache.idleBytes == 64ull << 20);
+        CHECK(fake::calls[GpuMethodClose] == closed + 1);
+        CHECK(!fake::find(blocks.back().address) || fake::find(blocks.back().address)->closed);
+        CHECK(fake::find(blocks.front().address) && !fake::find(blocks.front().address)->closed);
+        fake::finish(1);
+        trim(device);
+        CHECK(state(device).wholeCache.pendingBytes + state(device).wholeCache.idleBytes == 64ull << 20);
+        CHECK(!fake::find(blocks.back().address));
+        recycle(device, buffer);
+        fake::finishAtOnce(true);
+        drain(device);
+    }
+}
+
+static void wholeBoEviction() {
+    std::vector<Allocation> blocks;
+    for (Storage storage : {Storage::Cached, Storage::Private, Storage::Shared, Storage::Private})
+        blocks.push_back(allocation(16 << 20, storage));
+    const Allocation extra = allocation(64 << 10);
+    for (const Allocation &one : blocks) free(device, one);
+    CHECK(fake::find(blocks.front().address));
+    free(device, extra);
+    CHECK(!fake::find(blocks.front().address) && fake::find(blocks[1].address));
+    drain(device);
+    for (const Allocation &one : blocks) CHECK(!fake::find(one.address));
+    CHECK(!fake::find(extra.address));
+
+    const Allocation a = allocation(64 << 10);
+    free(device, a);
+    const auto since = a.whole->idleSince;
+    trim(device, since + std::chrono::milliseconds(1999));
+    CHECK(fake::find(a.address));
+    trim(device, since + std::chrono::seconds(2));
+    CHECK(!fake::find(a.address));
+}
+
+static void wholeBoConcurrentUse() {
+    const size_t before = fake::live();
+    std::array<std::thread, 4> workers;
+    std::barrier start{int(workers.size())};
+    for (unsigned i = 0; i < workers.size(); i++) {
+        workers[i] = std::thread([&, i] {
+            start.arrive_and_wait();
+            for (unsigned j = 0; j < 256; j++) {
+                const Allocation a = allocation(65537 + j, j % 2 ? Storage::Shared : Storage::Cached);
+                CHECK(zeroed(a));
+                memset(a.contents, i + 1, a.bytes);
+                if ((i + j) % 7 == 0) drain(device);
+                const auto *bytes = static_cast<const unsigned char *>(a.contents);
+                CHECK(std::all_of(bytes, bytes + a.bytes, [i](unsigned char c) { return c == i + 1; }));
+                free(device, a);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    drain(device);
+    CHECK(fake::live() == before);
+}
+
 static void importsKeepTheirIdentity() {
     Allocation surface, pages;
     CHECK(!importSurface(device, 42, &surface));
     const fake::Bo *bo = fake::find(surface.address);
     CHECK(bo->source == GpuBoSurface && bo->object == 42 && surface.bytes == bo->bytes && !surface.contents);
-    void *memory = aligned_alloc(16384, 32768);
-    CHECK(!importPages(device, memory, 32768, &pages));
+    void *memory = aligned_alloc(16384, 65536);
+    CHECK(!importPages(device, memory, 65536, &pages));
+    CHECK(!surface.whole && !pages.whole);
     CHECK(pages.contents == memory && fake::find(pages.address)->object == reinterpret_cast<uintptr_t>(memory));
     free(device, surface);
     free(device, pages);
@@ -2071,10 +2239,18 @@ int main(int, char **arguments) {
     CHECK(!loadShader(device, broken));
 
     Queue *queue = makeQueue(device);
+    wholeBoReuseProbe();
     smallAllocationsShareMemory();
     aRangeIsReusedOnceTheGpuIsDone(queue);
     largeAllocationsAreTheKernels(queue);
+    wholeBoBuckets();
+    wholeBoBypasses();
+    wholeBoWaitsForGpu(queue);
+    wholeBoPendingBudget(queue);
+    wholeBoEviction();
+    wholeBoConcurrentUse();
     importsKeepTheirIdentity();
+    printf("whole-BO: buckets, clearing, exclusions, storage, FIFO, jobs, purgeable, expiry/drain and concurrency passed\n");
     addressesGetMemoryPageByPage(queue);
     tilesAreWhereTheHardwareLooks();
     equalSamplersShareASlot();
@@ -2114,6 +2290,7 @@ int main(int, char **arguments) {
     oneOfSeveralEventsIsEnough();
     aClosedQueueFinishesItsJobs();
     aCommandBufferIsUsedAgain(queue);
+    drain(device);
     CHECK(endsWith(alone));
     fake::loseGpu();
     CHECK(lost(device));

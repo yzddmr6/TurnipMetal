@@ -92,6 +92,7 @@ void startThread(const char *name, std::function<void()> run) {
     std::vector<Idle> _memoryless;                     // that no texture has, oldest first
     std::mutex _memorylessLock;
     bool _trimming;
+    dispatch_source_t _memoryPressure;
 }
 
 @synthesize registryID = _registryID, noMemory = _noMemory;
@@ -102,6 +103,17 @@ void startThread(const char *name, std::function<void()> run) {
     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
     _specialTextures = [NSMapTable strongToWeakObjectsMapTable];
     _noMemory = [AdrenoMemory noneYetOn:self];
+    _memoryPressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                              DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                              dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (_memoryPressure) {
+        __weak AdrenoDevice *weakDevice = self;
+        dispatch_source_set_event_handler(_memoryPressure, ^{
+            AdrenoDevice *device = weakDevice;
+            if (device) [device drainMemory];
+        });
+        dispatch_resume(_memoryPressure);
+    }
     IOObjectRetain(accelerator);
     _accelerator = accelerator;
     IORegistryEntryGetRegistryEntryID(accelerator, &_registryID);
@@ -164,7 +176,7 @@ void startThread(const char *name, std::function<void()> run) {
             return memory;
         }
     }
-    return [AdrenoMemory allocate:size.size alignment:size.align options:MTLResourceStorageModeMemoryless tracked:true device:self];
+    return [AdrenoMemory allocate:size.size alignment:size.align options:MTLResourceStorageModeMemoryless tracked:true cacheable:true device:self];
 }
 
 - (void)giveMemoryless:(AdrenoMemory *)memory {
@@ -172,6 +184,12 @@ void startThread(const char *name, std::function<void()> run) {
     _memoryless.push_back({memory, Clock::now()});
     if (_memoryless.size() > memorylessKept) _memoryless.erase(_memoryless.begin());
     if (!_trimming) [self trimMemoryless];
+}
+
+- (void)drainMemory {
+    adreno::drain(_gpu);
+    std::lock_guard lock(_memorylessLock);
+    _memoryless.clear();
 }
 
 // Lets go of what has been idle for long, and looks again as long as there is any. The caller has the lock.
