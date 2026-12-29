@@ -120,7 +120,15 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
             k.dynamic_renderpass = true;
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
-        tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
+        if (state->info.props.supports_double_threadsize) {
+            const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                .requiredSubgroupSize = state->info.threadsize_base,
+            };
+            tu_shader_key_subgroup_size(&k, false, true, &subgroupInfo, &compiler);
+        } else {
+            tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
+        }
         const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
         s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
         if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);

@@ -320,7 +320,15 @@ size_t printStep(struct tu_compiler &compiler, unsigned index, void (*work)(cons
     struct tu_pipeline_layout layout = {};
     layout.push_constant_size = shader::pushConstantBytes(false);
     stages[MESA_SHADER_COMPUTE] = nir;
-    tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
+    if (compiler.ir3->info->props.supports_double_threadsize) {
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupInfo = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = compiler.ir3->info->threadsize_base,
+        };
+        tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, true, &subgroupInfo, &compiler);
+    } else {
+        tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
+    }
     tu_preprocess_nir(&compiler, nir, &keys[MESA_SHADER_COMPUTE]);
     if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
         return 0;
