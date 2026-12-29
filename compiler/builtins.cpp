@@ -417,11 +417,30 @@ mesa_scope memoryScope(uint64_t scope) {
 // OpenCL hands on its own flags, with global and local memory the other way round and not always constant: it gets all memories.
 Value barrier(const Call &c) {
     const bool ordered = c.count() == 3;
-    const uint64_t scope = c.immediate(ordered ? 2 : 1);
-    const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
-    auto modes = memories(c, ordered ? c.immediate(0) : 1 | 2 | 4);
-    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = modes ? memoryScope(scope) : SCOPE_NONE,
-                .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
+    const unsigned scopeIndex = ordered ? 2 : 1;
+    auto *scopeConst = dyn_cast<llvm::ConstantInt>(c.operand(scopeIndex));
+    auto *flagsConst = ordered ? dyn_cast<llvm::ConstantInt>(c.operand(0)) : nullptr;
+    auto modes = memories(c, flagsConst ? flagsConst->getZExtValue() : 1 | 2 | 4);
+    if (scopeConst) {
+        const uint64_t scope = scopeConst->getZExtValue();
+        const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
+        nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = modes ? memoryScope(scope) : SCOPE_NONE,
+                    .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
+        return {};
+    }
+    // OpenCL may pass a runtime memory scope: keep the execution barrier unconditional and emit the
+    // wider SCOPE_DEVICE fence (which triggers ccinv on A7XX) only when scope requires device visibility.
+    auto *b = c.b();
+    if (modes) {
+        nir_def *scopeVal = nir_u2u32(b, c.def(scopeIndex));
+        nir_def *isDevice = nir_iand(b, nir_uge_imm(b, scopeVal, 2), nir_ine_imm(b, scopeVal, 4));
+        nir_if *branch = nir_push_if(b, isDevice);
+        nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+        nir_push_else(b, branch);
+        nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+        nir_pop_if(b, branch);
+    }
+    nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_NONE, .memory_semantics = nir_memory_semantics(0), .memory_modes = nir_variable_mode(0));
     return {};
 }
 Value fence(const Call &c) {
