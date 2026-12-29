@@ -77,6 +77,14 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "memoryless-pool"
+paths = ["driver/MemorylessPool.h", "driver/Device.mm", "tests/memoryless_pool.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all tests/memoryless_pool.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "driver-contract"
 paths = ["driver/", "tools/metal_driver.py", "tests/driver_contract.py", "tests/objc_images.py"]
 needs = ["MACOS_SHARED_CACHE", "METAL_DRIVER"]
