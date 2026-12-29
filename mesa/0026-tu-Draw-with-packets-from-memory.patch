@@ -16,7 +16,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -9686,6 +9686,55 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -9686,6 +9686,65 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
  }
  TU_GENX(tu_CmdDrawIndexed);
  
@@ -36,6 +36,16 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +      tu6_emit_vs_params(cmd, NULL, 0, 0, 0, 0, true);
 +   else
 +      tu6_emit_empty_vs_params<CHIP>(cmd);
++
++   if (CHIP < A8XX &&
++       (cmd->state.renderpass_cache.pending_flush_bits & TU_CMD_FLAG_WAIT_FOR_ME)) {
++      if (!cmd->state.rp.disable_gmem) {
++         cmd->state.rp.force_render_mode_reason = "Indirect packets written in render pass on A7XX";
++         cmd->state.rp.disable_gmem = true;
++      }
++      cmd->state.renderpass_cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++      cmd->state.renderpass_cache.pending_flush_bits &= ~TU_CMD_FLAG_WAIT_FOR_ME;
++   }
 +
 +   tu6_draw_common<CHIP>(cmd, cs, true, draw_count);
 +   cmd->state.rp.drawcall_count += draw_count - 1;

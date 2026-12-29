@@ -427,7 +427,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     /* For the workaround above, because it's using the "wrong" context for
-@@ -10889,6 +11017,43 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10889,6 +11017,49 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  }
  TU_GENX(tu_dispatch);
  
@@ -444,6 +444,11 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   constexpr auto memory = TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE |
 +                           TU_CMD_FLAG_WAIT_FOR_IDLE;
 +
++   if (CHIP < A8XX && !cmd->state.rp.disable_gmem) {
++      cmd->state.rp.force_render_mode_reason = "Tile dispatch in render pass on A7XX";
++      cmd->state.rp.disable_gmem = true;
++   }
++
 +   tu_emit_cache_flush_renderpass<CHIP>(cmd);
 +
 +   tu_cond_exec_start(&cmd->draw_cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
@@ -451,10 +456,11 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +                                     CP_COND_REG_EXEC_0_SYSMEM);
 +   cache->flush_bits |= memory | TU_CMD_FLAG_CCU_CLEAN_COLOR |
 +                        TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
++                        TU_CMD_FLAG_BLIT_CACHE_CLEAN |
 +                        TU_CMD_FLAG_WAIT_FOR_ME;
 +   tu_emit_cache_flush_renderpass<CHIP>(cmd);
 +   tu_dispatch<CHIP>(cmd, info);
-+   cache->flush_bits |= memory;
++   cache->flush_bits |= memory | TU_CMD_FLAG_CCU_INVALIDATE_COLOR;
 +   tu_emit_cache_flush_renderpass<CHIP>(cmd);
 +   tu_cond_exec_end(&cmd->draw_cs);
 +}
