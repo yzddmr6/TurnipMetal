@@ -6,6 +6,8 @@
 #include "../SurfacePixels.h"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <os/lock.h>
 #include <vector>
 
@@ -220,17 +222,48 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
         .pPlaneLayouts = layout,
     };
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    VkFormat twins[] = {_format, twin == _shape.pixelFormat || _tenBit ? _format : format::info(twin).format};
+    const VkFormat twinFormat = twin == _shape.pixelFormat || _tenBit ? _format : format::info(twin).format;
+    std::array<VkFormat, 32> viewFormats{};
+    uint32_t viewFormatCount = 0;
+    bool formatListFits = true;
+    const auto addViewFormat = [&](VkFormat format) {
+        if (format != VK_FORMAT_UNDEFINED && std::ranges::find(viewFormats.begin(), viewFormats.begin() + viewFormatCount, format) ==
+                                                   viewFormats.begin() + viewFormatCount) {
+            assert(viewFormatCount < viewFormats.size());
+            if (viewFormatCount == viewFormats.size()) {
+                formatListFits = false;
+                return;
+            }
+            viewFormats[viewFormatCount++] = format;
+        }
+    };
+    addViewFormat(_format);
+    addViewFormat(twinFormat);
     // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
-    if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) twins[1] = VK_FORMAT_R64_UINT;
+    const bool atomicView = _shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic);
+    if (atomicView) addViewFormat(VK_FORMAT_R64_UINT);
+    // An image for views of any format keeps its channels in another order than the display reads.
+    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed, twinView = _format != twinFormat;
+    if (anyView) {
+        viewFormatCount = 0;
+        for (const VkFormat format : format::compatibleColorFormats(_shape.pixelFormat)) addViewFormat(format);
+        if (!viewFormatCount) {
+            addViewFormat(_format);
+            addViewFormat(twinFormat);
+        }
+        if (atomicView) addViewFormat(VK_FORMAT_R64_UINT);
+    }
+    const bool hasFormatList = anyView || twinView || atomicView;
+    if (!formatListFits) {
+        logRefusal(@"too many compatible texture view formats");
+        return false;
+    }
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
-        .viewFormatCount = 2,
-        .pViewFormats = twins,
+        .viewFormatCount = viewFormatCount,
+        .pViewFormats = viewFormats.data(),
     };
-    // An image for views of any format keeps its channels in another order than the display reads.
-    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed, twinView = twins[0] != twins[1];
     const bool is3D = _shape.type == MTLTextureType3D;
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
@@ -241,8 +274,8 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = !anyView && twinView ? static_cast<const void *>(&list) : list.pNext,
-        .flags = (anyView || twinView ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
+        .pNext = hasFormatList ? static_cast<const void *>(&list) : list.pNext,
+        .flags = (hasFormatList ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
                  (_shape.isCube() ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
                  (_shape.tileBytes ? VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT : 0u) |
                  (is3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u),
@@ -655,6 +688,14 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     if ((_tenBit = parent->_tenBit && shape.pixelFormat == parent->_shape.pixelFormat)) _format = parent->_format;
     _hostTransfer = parent->_hostTransfer;
     _sparse = parent->_sparse;
+    const bool blockedRgb9E5View = parent->_shape.usage & MTLTextureUsagePixelFormatView && !parent->_compressed &&
+                                   parent->_format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                                   format::info(parent->_shape.pixelFormat).blockBytes == 4 &&
+                                   shape.pixelFormat == MTLPixelFormatRGB9E5Float;
+    if (blockedRgb9E5View) {
+        logRefusal(@"RGB9E5Float view is excluded from the mutable UBWC format list");
+        return nil;
+    }
     const format::Coded *coded = parent->_codes ? format::coded(shape.pixelFormat) : nullptr;
     if (coded && coded->format == parent->_format) {
         _format = parent->_format;

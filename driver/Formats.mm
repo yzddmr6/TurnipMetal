@@ -199,6 +199,64 @@ const Coded *coded(MTLPixelFormat metal) {
     return entry == std::end(codedEntries) ? nullptr : &entry->coded;
 }
 
+// Vulkan groups ordinary uncompressed colour formats by texel block size. A8
+// is the one alpha-only class, and RGB9E5 is kept separate for the A830 UBWC
+// layout used by Turnip.
+
+std::span<const VkFormat> compatibleColorFormats(MTLPixelFormat metal) {
+    struct Groups {
+        std::array<std::array<std::array<VkFormat, 32>, 2>, 5> formats{};
+        std::array<std::array<uint8_t, 2>, 5> counts{};
+    };
+    static const Groups groups = [] {
+        Groups result;
+        for (const Entry &entry : entries) {
+            const Info &one = entry.info;
+            if (coded(entry.metal) || one.format == VK_FORMAT_UNDEFINED || one.aspects != Color || one.blockWidth != 1 ||
+                one.blockHeight != 1)
+                continue;
+            size_t group;
+            switch (one.blockBytes) {
+            case 1: group = 0; break;
+            case 2: group = 1; break;
+            case 4: group = 2; break;
+            case 8: group = 3; break;
+            case 16: group = 4; break;
+            default: continue;
+            }
+            const bool special = one.format == VK_FORMAT_A8_UNORM || one.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+            auto add = [&](size_t variant) {
+                auto formats = std::span(result.formats[group][variant]).first(result.counts[group][variant]);
+                if (std::ranges::find(formats, one.format) == formats.end())
+                    result.formats[group][variant][result.counts[group][variant]++] = one.format;
+            };
+            if (one.blockBytes == 1) {
+                add(special ? 1 : 0);
+            } else if (one.blockBytes == 4) {
+                if (one.format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) add(0);
+                add(1);
+            } else {
+                add(0);
+            }
+        }
+        return result;
+    }();
+    const Info &one = info(metal);
+    if (coded(metal) || one.format == VK_FORMAT_UNDEFINED || one.aspects != Color || one.blockWidth != 1 || one.blockHeight != 1)
+        return {};
+    size_t group;
+    switch (one.blockBytes) {
+    case 1: group = 0; break;
+    case 2: group = 1; break;
+    case 4: group = 2; break;
+    case 8: group = 3; break;
+    case 16: group = 4; break;
+    default: return {};
+    }
+    const size_t variant = one.format == VK_FORMAT_A8_UNORM || one.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    return std::span(groups.formats[group][variant]).first(groups.counts[group][variant]);
+}
+
 namespace {
 
 // Codes are Y, Cb, Cr; a component format shows them as red Cr, green Y and blue Cb.

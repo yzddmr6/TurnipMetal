@@ -11,6 +11,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <span>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -229,6 +230,171 @@ static void destroy(const Picture &p) {
     vkDestroyImageView(device->handle, p.view, nullptr);
     vkDestroyImage(device->handle, p.image, nullptr);
     free(device, p.memory);
+}
+
+static bool mutableImageUsesUbwc(VkFormat base, std::span<const VkFormat> formats, VkDeviceSize *size = nullptr) {
+    const VkImageFormatListCreateInfo list = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .viewFormatCount = uint32_t(formats.size()),
+        .pViewFormats = formats.data(),
+    };
+    const VkImageCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &list,
+        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = base,
+        .extent = {256, 256, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    VkImage image;
+    CHECK(vkCreateImage(device->handle, &info, nullptr, &image) == VK_SUCCESS);
+    VkMemoryRequirements needs;
+    vkGetImageMemoryRequirements(device->handle, image, &needs);
+    if (size) *size = needs.size;
+    const bool ubwc = tu_image_from_handle(image)->layout[0].ubwc;
+    vkDestroyImage(device->handle, image, nullptr);
+    return ubwc;
+}
+
+static void mutableFormatListsUseUbwc() {
+    static constexpr VkFormat formats8[] = {
+        VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
+    };
+    static constexpr VkFormat formats8Alpha[] = {VK_FORMAT_A8_UNORM};
+    static constexpr VkFormat formats16[] = {
+        VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT, VK_FORMAT_R16_SFLOAT,
+        VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SRGB, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT,
+        VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16,
+        VK_FORMAT_A1R5G5B5_UNORM_PACK16,
+    };
+    static constexpr VkFormat formats32[] = {
+        VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT,
+        VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+    };
+    static constexpr VkFormat formats64[] = {
+        VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+    };
+    static constexpr VkFormat formats64WithR64[] = {
+        VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R64_UINT,
+    };
+    static constexpr VkFormat formats128[] = {
+        VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_SFLOAT,
+    };
+
+    // A830 Mesa keeps 8-bit color linear and cannot compress R64_UINT. Keep
+    // these Vulkan class checks explicit, then require UBWC for supported classes.
+    VkDeviceSize listed, plain;
+    CHECK(!mutableImageUsesUbwc(VK_FORMAT_R8_UNORM, formats8, &listed));
+    CHECK(!mutableImageUsesUbwc(VK_FORMAT_A8_UNORM, formats8Alpha, &listed));
+    for (const auto &[base, formats] : std::array{
+             std::pair{VK_FORMAT_R16_UNORM, std::span<const VkFormat>(formats16)},
+             std::pair{VK_FORMAT_R32_UINT, std::span<const VkFormat>(formats32)},
+             std::pair{VK_FORMAT_R32G32_UINT, std::span<const VkFormat>(formats64)},
+             std::pair{VK_FORMAT_R32G32B32A32_UINT, std::span<const VkFormat>(formats128)},
+         }) {
+        CHECK(mutableImageUsesUbwc(base, formats, &listed));
+        CHECK(mutableImageUsesUbwc(base, std::span(&base, 1), &plain));
+        CHECK(listed == plain);
+    }
+    CHECK(!mutableImageUsesUbwc(VK_FORMAT_R32G32_UINT, formats64WithR64, &listed));
+
+    static constexpr VkFormat formats32WithRgb9E5[] = {
+        VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT,
+        VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+    };
+    VkDeviceSize compressed, linear;
+    CHECK(mutableImageUsesUbwc(VK_FORMAT_R32_UINT, formats32, &compressed));
+    CHECK(!mutableImageUsesUbwc(VK_FORMAT_R32_UINT, formats32WithRgb9E5, &linear));
+    CHECK(compressed != linear);
+    CHECK(!mutableImageUsesUbwc(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, formats32WithRgb9E5));
+
+    static constexpr VkFormat views[] = {
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_SRGB,
+    };
+    const VkImageFormatListCreateInfo list = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .viewFormatCount = uint32_t(std::size(views)),
+        .pViewFormats = views,
+    };
+    const VkImageCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &list,
+        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {64, 64, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    VkImage image;
+    CHECK(vkCreateImage(device->handle, &info, nullptr, &image) == VK_SUCCESS);
+    for (const VkFormat format : views) {
+        const VkImageViewCreateInfo view = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        VkImageView handle;
+        CHECK(vkCreateImageView(device->handle, &view, nullptr, &handle) == VK_SUCCESS);
+        vkDestroyImageView(device->handle, handle, nullptr);
+    }
+    vkDestroyImage(device->handle, image, nullptr);
+
+    static constexpr VkFormat atomicViews[] = {
+        VK_FORMAT_R32G32_UINT, VK_FORMAT_R64_UINT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    };
+    const VkImageFormatListCreateInfo atomicList = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .viewFormatCount = uint32_t(std::size(atomicViews)),
+        .pViewFormats = atomicViews,
+    };
+    const VkImageCreateInfo atomicInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &atomicList,
+        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R32G32_UINT,
+        .extent = {64, 64, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    CHECK(vkCreateImage(device->handle, &atomicInfo, nullptr, &image) == VK_SUCCESS);
+    for (const VkFormat format : atomicViews) {
+        const VkImageViewCreateInfo view = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        VkImageView handle;
+        CHECK(vkCreateImageView(device->handle, &view, nullptr, &handle) == VK_SUCCESS);
+        vkDestroyImageView(device->handle, handle, nullptr);
+    }
+    vkDestroyImage(device->handle, image, nullptr);
 }
 
 // With a format for depth or stencil: tests and writes them, and draws to nothing else.
@@ -2077,6 +2243,7 @@ int main(int, char **arguments) {
     importsKeepTheirIdentity();
     addressesGetMemoryPageByPage(queue);
     tilesAreWhereTheHardwareLooks();
+    mutableFormatListsUseUbwc();
     equalSamplersShareASlot();
     writesToATextureNotMadeForThemAreLost(queue);
     anyAllocationMayBeRefused(queue);

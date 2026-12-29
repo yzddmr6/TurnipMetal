@@ -4,6 +4,8 @@
 #import "MetalSPI.h"
 #include "../shader_abi.h"
 
+#include <span>
+
 namespace format {
 
 // The formats Metal's public header does not name.
@@ -48,6 +50,10 @@ void decode(const Coded &, const char *codes, __fp16 (&color)[4]);
 void encode(const Coded &, const __fp16 (&color)[4], char *codes);
 
 VkFormatFeatureFlags2 features(VkPhysicalDevice, VkFormat);
+
+// The ordinary single-texel colour formats that Metal permits as views of a texel of this size.
+// Block, depth/stencil, coded and multi-planar formats are left out.
+std::span<const VkFormat> compatibleColorFormats(MTLPixelFormat);
 
 VkFormat vertex(MTLVertexFormat, bool toFloat);        // VK_FORMAT_UNDEFINED: this GPU cannot fetch it for such an attribute
 
