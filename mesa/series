@@ -58,3 +58,4 @@
 0062-ir3-spill-Set-the-flags-of-values-within-a-live-in.patch
 0063-ir3-spill-Free-what-a-block-recorded-with-its-last-s.patch
 0064-ir3-legalize-Keep-one-state-for-each-block.patch
+0065-ir3-postsched-Free-the-graph-of-a-block-with-the-blo.patch
