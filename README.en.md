@@ -58,7 +58,7 @@ All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. Th
 | Metal 4 | ✅ | Queues, argument tables, compiler, archives, barriers, timestamps, texture view pools, tensors and the machine learning encoder |
 | OpenGL, OpenCL | ✅ | Through the system's own renderers |
 
-The driver reports the GPU families Apple 1–3, Mac 1–2, Common 1–3 and Metal 4. [Architecture](docs/ARCHITECTURE.en.md#not-supported) has the exact limits of each area.
+The driver reports the GPU families Apple 1–3, Mac 1–2, Common 1–3 and Metal 3–4. [Architecture](docs/ARCHITECTURE.en.md#not-supported) has the exact limits of each area.
 
 ## Performance
 

@@ -2,6 +2,8 @@
 // What the device says about itself, tried out: each YES by a small program, each limit at its edge, each NO by asking anyway.
 #import "../Gpu.h"
 
+#include <bit>
+
 namespace {
 
 // Ends the case: a feature the device does not claim has to be refused with a reason, not made and not dropped in silence.
@@ -125,6 +127,7 @@ CASE("capability.families") {
     for (size_t i = 1; i < std::size(apple); i++)
         expect(![device supportsFamily:apple[i]] || [device supportsFamily:apple[i - 1]], @"Apple%zu without Apple%zu", i + 1, i);
     for (MTLGPUFamily family : common) expect([device supportsFamily:family], @"not of the family Common%ld", long(family - 3000));
+    expect(![device supportsFamily:MTLGPUFamilyMetal4] || [device supportsFamily:MTLGPUFamilyMetal3], @"Metal4 without Metal3");
     require([device supportsFamily:MTLGPUFamilyMac2], @"not of the family Mac2, without which WebGPU and ANGLE do not start");
     expect(device.maxThreadsPerThreadgroup.width >= 1024, @"%lu threads in a group; Mac2 has 1024", device.maxThreadsPerThreadgroup.width);
     expect(device.maxBufferLength >= 256 << 20 && device.recommendedMaxWorkingSetSize >= 1ull << 30, @"buffers up to %lu bytes, a working set of %llu",
@@ -430,6 +433,39 @@ CASE("capability.dynamic-libraries") {
     id<MTLDynamicLibrary> made = source ? [device newDynamicLibrary:source error:&error] : nil;
     if (!device.supportsDynamicLibraries) expectRefusal(@"supportsDynamicLibraries", made, error);
     expect(made, @"no dynamic library: %@", error.localizedDescription);
+}
+
+CASE("capability.metal-3") {
+    // What programs go by this family for has cases of its own, but for bfloat. Apple6 has it too, and no query tells.
+    if (![device supportsFamily:MTLGPUFamilyMetal3] && ![device supportsFamily:MTLGPUFamilyApple6]) refused(@"neither Metal3 nor Apple6");
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(device const float4 *in [[buffer(0)]], device bfloat4 *rounded [[buffer(1)]], device float4 *tripled [[buffer(2)]],
+                uint at [[thread_position_in_grid]]) {
+    rounded[at] = bfloat4(in[at]);
+    tripled[at] = float4(rounded[at]) * 3;
+}
+)metal");
+    // Each number of a bfloat's bits, and others behind it: just below the middle to the next, in the middle, where the even one is right, and
+    // just above it. No subnormal numbers, and none whose triple is too large.
+    constexpr uint32_t behind[] = {0, 0x7fff, 0x8000, 0x8001};
+    std::vector<uint32_t> bits;
+    for (uint32_t upper = 0; upper < 1 << 16; upper++)
+        if (const uint32_t exponent = upper >> 7 & 255; exponent >= 1 && exponent <= 252)
+            for (uint32_t lower : behind) bits.push_back(upper << 16 | lower);
+    id<MTLBuffer> in = buffer(bits), rounded = buffer(bits.size() * 2), tripled = buffer(bits.size() * 4);
+    dispatch(state, MTLSizeMake(bits.size() / 4, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:rounded offset:0 atIndex:1];
+        [encoder setBuffer:tripled offset:0 atIndex:2];
+    });
+    for (size_t i = 0; i < bits.size(); i++) {
+        const uint32_t upper = bits[i] >> 16, lower = bits[i] & 0xffff;
+        const uint32_t want = upper + (lower > 0x8000 || (lower == 0x8000 && upper % 2));
+        const uint32_t got = contents<uint16_t>(rounded)[i];
+        const float triple = contents<float>(tripled)[i];
+        require(got == want, @"%#010x becomes the bfloat %#06x, not %#06x", bits[i], got, want);
+        require(triple == std::bit_cast<float>(want << 16) * 3, @"three times the bfloat %#06x is %g", want, triple);
+    }
 }
 
 CASE("capability.metal-4") {

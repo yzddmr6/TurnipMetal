@@ -21,6 +21,7 @@ using ushort = unsigned short;
 using uint = unsigned;
 using ulong = unsigned long;
 using half = _Float16;
+using bfloat = half;                                    // another format, which nothing here looks at
 
 template <class T, int n> using vec = T __attribute__((ext_vector_type(n)));
 template <class T> struct shape { using scalar = T; static constexpr int size = 1; };
@@ -38,12 +39,13 @@ template <class V, class... A> V make(A... parts) {
 #define VECTORS(type)                                                                                 \
     using type##2 = vec<type, 2>; using type##3 = vec<type, 3>; using type##4 = vec<type, 4>;
 VECTORS(float) VECTORS(half) VECTORS(int) VECTORS(uint) VECTORS(short) VECTORS(ushort) VECTORS(char) VECTORS(uchar) VECTORS(bool)
-VECTORS(ulong)
+VECTORS(ulong) VECTORS(bfloat)
 #define float2(...) make<float2>(__VA_ARGS__)
 #define float3(...) make<float3>(__VA_ARGS__)
 #define float4(...) make<float4>(__VA_ARGS__)
 #define half2(...) make<half2>(__VA_ARGS__)
 #define half4(...) make<half4>(__VA_ARGS__)
+#define bfloat4(...) make<bfloat4>(__VA_ARGS__)
 #define int2(...) make<int2>(__VA_ARGS__)
 #define int3(...) make<int3>(__VA_ARGS__)
 #define int4(...) make<int4>(__VA_ARGS__)

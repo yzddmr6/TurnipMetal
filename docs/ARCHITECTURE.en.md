@@ -279,7 +279,7 @@ Whether something is supported can be asked of the device. What it lacks fails w
 - GPU counters other than timestamps where a pass begins and ends, and the counters of accesses to sparse textures;
 - an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's.
 
-The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 4.
+The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 3–4.
 
 ## Sources and thanks
 

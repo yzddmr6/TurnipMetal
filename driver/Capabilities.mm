@@ -10,9 +10,10 @@
 namespace {
 
 // Core Image needs Apple2, QuartzCore batches draws with Apple3, and ANGLE and WebGPU need Mac2, which contains Mac1 and the common ones.
+// Every GPU of Metal4 in Apple's feature set tables is of Metal3, by which programs know of mesh functions, sums of a simdgroup and bfloat.
 constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3, MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2,
-    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal4,
+    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal3, MTLGPUFamilyMetal4,
 };
 
 // The first number after the Macs' that Metal knows. Those three are for GPUs that get no new features: their shaders reach the compiler

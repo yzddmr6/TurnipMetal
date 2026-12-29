@@ -279,7 +279,7 @@ Snapintosh 的 [SnapMetal](https://github.com/Snapintosh/SnapMetal) 介于后两
 - 除一个通道开始和结束的时间戳以外的 GPU 计数器，以及稀疏贴图的访问计数；
 - 只舍入一次的 `fma()`：这块 GPU 的乘加舍入两次，半精度的 `a * b + c` 也是，末位可能和 Apple GPU 不同。
 
-GPU 家族报告 Apple 1–3、Mac 1–2、Common 1–3 和 Metal 4。
+GPU 家族报告 Apple 1–3、Mac 1–2、Common 1–3 和 Metal 3–4。
 
 ## 来源与致谢
 
