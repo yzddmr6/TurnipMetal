@@ -111,6 +111,15 @@ static void loadUniforms(tu_cs *cs, uint32_t opcode, a6xx_state_block block, con
     tu_cs_emit_qw(cs, address | uint64_t(A6XX_UBO_1_SIZE(DIV_ROUND_UP(ubo.size, 4))) << 32);
 }
 
+// Chips without load_shader_consts_via_preamble (e.g. A7XX gen2) upload driver params via ST6_CONSTANTS.
+static void loadConstants(tu_cs *cs, uint32_t opcode, a6xx_state_block block, uint32_t offset, uint32_t units, uint64_t address) {
+    if (!units) return;
+    tu_cs_emit_pkt7(cs, opcode, 3);
+    tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(offset) | CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) | CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+                       CP_LOAD_STATE6_0_STATE_BLOCK(block) | CP_LOAD_STATE6_0_NUM_UNIT(units));
+    tu_cs_emit_qw(cs, address);
+}
+
 // As a draw decides it, but for depth and stencil tests that are not known here.
 static a6xx_ztest_mode depthMode(const tu_shader *fragment, bool alphaToCoverage, bool onlyStencil) {
     const ir3_shader_variant *v = fragment->variant;
@@ -176,9 +185,33 @@ bool makeRenderPipeline(Device *d, const ChosenPipeline &chosen, Allocation *mem
         tu_cs_reserve_space(&cs, words);
         for (const tu_draw_state &state : pass.states)
             if (state.size) tu_cs_emit_array(&cs, packetsOf(pipeline, state), state.size);
-        loadUniforms(&cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, vertex->variant->const_state->driver_params_ubo, vertexUniforms);
-        if (pass.passes != CP_SET_DRAW_STATE__0_BINNING)
-            loadUniforms(&cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, fragment->const_state.fdm_ubo, fragmentUniforms);
+        if (state(d).tu->physical_device->info->props.load_shader_consts_via_preamble) {
+            loadUniforms(&cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, vertex->variant->const_state->driver_params_ubo, vertexUniforms);
+            if (pass.passes != CP_SET_DRAW_STATE__0_BINNING)
+                loadUniforms(&cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, fragment->const_state.fdm_ubo, fragmentUniforms);
+        } else {
+            const tu_program_descriptor_linkage &vsLink = program.link[MESA_SHADER_VERTEX];
+            if (ir3_const_can_upload(&vsLink.const_state.allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, vsLink.constlen)) {
+                const auto &alloc = vsLink.const_state.allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS];
+                const uint32_t units = std::min<uint32_t>(
+                    DIV_ROUND_UP(sizeof vertexNumbers, 16),
+                    std::min<uint32_t>(alloc.size_vec4, vsLink.constlen - alloc.offset_vec4));
+                loadConstants(&cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, alloc.offset_vec4, units, vertexUniforms);
+            }
+            if (pass.passes != CP_SET_DRAW_STATE__0_BINNING) {
+                const tu_program_descriptor_linkage &fsLink = program.link[MESA_SHADER_FRAGMENT];
+                if (fsLink.const_state.num_driver_params > IR3_DP_FS_DYNAMIC) {
+                    const uint32_t offset =
+                        fsLink.const_state.allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 + IR3_DP_FS_DYNAMIC / 4;
+                    if (offset < fsLink.constlen) {
+                        const uint32_t units = std::min<uint32_t>(
+                            DIV_ROUND_UP(fsLink.const_state.num_driver_params - IR3_DP_FS_DYNAMIC, 4),
+                            std::min<uint32_t>(std::size(fragmentNumbers) / 4, fsLink.constlen - offset));
+                        loadConstants(&cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, offset, units, fragmentUniforms);
+                    }
+                }
+            }
+        }
         TU_CALLX(state(d).tu, emitDepthMode)(&cs, depthMode(fragment, samples.alpha_to_coverage_enable, chosen.onlyStencil));
         u_foreach_bit (i, chosen.ownStrides) tu_cs_emit_regs(&cs, A6XX_VFD_VERTEX_BUFFER_STRIDE(i, chosen.strides[i]));
         static_assert(!shader::recordAddressOffset(shader::Stage::Vertex) && shader::recordAddressOffset(shader::Stage::Fragment) == sizeof *records);
