@@ -125,16 +125,20 @@ void addResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint6
     tu_cs_emit_qw(cs, scratch);
 }
 
-// As tu_CmdWriteTimestamp2 does it.
-void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
-    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
-    tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+// As tu_CmdWriteTimestamp2 and emit_counter_barrier<CHIP> do it.
+template <chip CHIP> static void emitTimestamp(tu_cs *cs, uint64_t to, bool afterWork) {
     if (afterWork) {
         tu_cs_emit_wfi(cs);
-        tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
-        tu_cs_emit(cs, 1);
+        if constexpr (CHIP >= A8XX) {
+            tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
+            tu_cs_emit(cs, 1);
+        }
     }
-    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A8XX));
+    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(CHIP));
+}
+void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
+    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
+    TU_CALLX(cmd->device, emitTimestamp)(cmd->state.pass ? &cmd->draw_cs : &cmd->cs, to, afterWork);
 }
 void waitForTimestamps(VkCommandBuffer commands) { tu_cs_emit_pkt7(&tu_cmd_buffer_from_handle(commands)->cs, CP_WAIT_MEM_WRITES, 0); }
 
