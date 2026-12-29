@@ -1,0 +1,829 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yy <yy@localhost>
+Date: Tue, 29 Dec 2026 22:25:00 +0800
+Subject: [PATCH] ir3: Avoid A7XX compute MAD shared splits, 2-const stalls, and 2-bank conflicts
+
+On Adreno A7XX (e.g. X1-85), three compiler patterns throttle compute
+mad.f32/mad.f16 throughput by 1.5x-6x:
+
+1. In-loop convergent fmad promotion to shared registers (3x-6x drop):
+   ir3_compiler_nir expands shared-register fmad into scalar mul.f + add.f
+   plus loop-carried shared movs. Inside compute loops (outside preambles),
+   keep fmad and its loop-carried accumulator phis on the vector GPR path.
+
+2. 2-const read-port bottleneck on in-loop mad.f32/mad.f16 (1.5x-2.0x drop):
+   Reading two or more const-file/immediate operands in one mad.f32/mad.f16
+   stalls issue (single 2-const mad.f32 takes 3 cycles; 2-hc mad.f16 drops
+   from 7.46 to 3.36-5.02 TFLOPS). After final ir3_cp, hoist extra const
+   sources of in-loop compute mad.f32/mad.f16 to the strictly dominating
+   loop preheader using bit-exact float moves (mov.f32f32 for FP32,
+   cov.f32f16 from 32-bit FP32 const file for FP16), keeping FNEG/FABS
+   modifiers on the mad source and capping hoisted scalars per preheader.
+
+3. 3-way same-parity GPR bank read conflicts (exact 2.0x drop):
+   Full (r_num & 1) and half (hr_num & 1) GPRs are banked by even (.x/.z)
+   vs odd (.y/.w) with 2 read ports per bank per cycle. Pre-scan 3-GPR mad
+   instructions in ir3_ra for A7XX compute shaders and bias free-slot
+   selection (and hard-conflict src reuse) toward the lower-conflict parity
+   bank within the existing wave-preserving register budget.
+
+Restricted to MESA_SHADER_COMPUTE on gen >= 7; bit-exact, zero washes.
+
+---
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2309,6 +2309,8 @@
+ /* copy-propagate: */
+ bool ir3_cp(struct ir3 *ir, struct ir3_shader_variant *so,
+             bool lower_imm_to_const);
++bool ir3_hoist_a7xx_loop_mad_consts(struct ir3 *ir,
++                                    struct ir3_shader_variant *so);
+ 
+ /* common subexpression elimination: */
+ bool ir3_cse(struct ir3 *ir);
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -94,6 +94,7 @@
+    unsigned num_arrays;
+ 
+    unsigned loop_depth;
++   bool in_preamble;
+ 
+    /* a common pattern for indirect addressing is to request the
+     * same address register multiple times.  To avoid generating
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -592,7 +592,16 @@
+       alu->op != nir_op_sdot_4x8_iadd &&
+       alu->op != nir_op_sdot_4x8_iadd_sat &&
+       alu->op != nir_op_sudot_4x8_iadd &&
+-      alu->op != nir_op_sudot_4x8_iadd_sat;
++      alu->op != nir_op_sudot_4x8_iadd_sat &&
++      /* On A7XX compute shaders, keep in-loop fmad on the full-rate vector
++       * mad.f32/mad.f16 path rather than splitting into scalar shared
++       * mul.f + add.f + movs.
++       */
++      !(ctx->so->type == MESA_SHADER_COMPUTE &&
++        ctx->compiler->gen == 7 &&
++        ctx->loop_depth > 0 &&
++        !ctx->in_preamble &&
++        alu->op == nir_op_fmad);
+ 
+    struct ir3_instruction **def = ir3_get_def(ctx, &alu->def, dst_sz);
+ 
+@@ -3288,6 +3297,7 @@
+       dst[0] = ir3_ELECT_MACRO(b);
+       break;
+    case nir_intrinsic_preamble_start_ir3:
++      ctx->in_preamble = true;
+       dst[0] = ir3_SHPS_MACRO(b);
+       break;
+ 
+@@ -3452,6 +3462,7 @@
+       break;
+ 
+    case nir_intrinsic_preamble_end_ir3: {
++      ctx->in_preamble = false;
+       ir3_SHPE(b);
+       break;
+    }
+@@ -4292,6 +4303,30 @@
+  * the phi's srcs might be defined after the phi due to back edges in
+  * the CFG.
+  */
++static bool
++nir_phi_is_loop_fmad_accum(struct ir3_context *ctx, nir_phi_instr *nphi)
++{
++   if (ctx->so->type != MESA_SHADER_COMPUTE || ctx->compiler->gen != 7 ||
++       ctx->loop_depth == 0 || ctx->in_preamble)
++      return false;
++
++   nir_foreach_use (use, &nphi->def) {
++      nir_instr *parent = nir_src_use_instr(use);
++      if (parent->type == nir_instr_type_alu &&
++          nir_instr_as_alu(parent)->op == nir_op_fmad)
++         return true;
++   }
++
++   nir_foreach_phi_src (nsrc, nphi) {
++      nir_instr *src_instr = nir_def_instr(nsrc->src.ssa);
++      if (src_instr->type == nir_instr_type_alu &&
++          nir_instr_as_alu(src_instr)->op == nir_op_fmad)
++         return true;
++   }
++
++   return false;
++}
++
+ static void
+ emit_phi(struct ir3_context *ctx, nir_phi_instr *nphi)
+ {
+@@ -4319,7 +4354,8 @@
+       phi->phi.nphi = nphi;
+       phi->phi.comp = i;
+ 
+-      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent)
++      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent &&
++          !nir_phi_is_loop_fmad_accum(ctx, nphi))
+          phi->dsts[0]->flags |= IR3_REG_SHARED;
+ 
+       dst[i] = phi;
+@@ -6178,6 +6214,8 @@
+       IR3_PASS(ir, ir3_cse);
+    }
+ 
++   progress |= IR3_PASS(ir, ir3_hoist_a7xx_loop_mad_consts, so);
++
+    if (progress) {
+       IR3_PASS(ir, ir3_dce, so);
+    }
+diff --git a/src/freedreno/ir3/ir3_cp.c b/src/freedreno/ir3/ir3_cp.c
+--- a/src/freedreno/ir3/ir3_cp.c
++++ b/src/freedreno/ir3/ir3_cp.c
+@@ -663,3 +663,286 @@
+ 
+    return ctx.progress;
+ }
++
++/*
++ * On Adreno A7XX (e.g. X1-85), mad.f32 and mad.f16 execute at full rate
++ * (3.74 TFLOPS FP32 / 7.46 TFLOPS FP16) with up to ONE const-file operand,
++ * but suffer a const-file read-port bottleneck when TWO OR MORE source
++ * operands come from the const file (or immediates), dropping throughput by
++ * 1.5x-2.0x (single 2-const mad.f32 takes 3 cycles; 2-hc mad.f16 drops from
++ * 7.46 to 3.36-5.02 TFLOPS).
++ *
++ * After final copy-propagation, hoist extra const/immed sources of in-loop
++ * compute mad.f32/mad.f16 into regular GPRs in the strictly dominating loop
++ * preheader using bit-exact float moves:
++ *   - mad.f32 const  -> mov.f32f32 r_tmp, cN.x
++ *   - mad.f16 const  -> cov.f32f16 hr_tmp, cN.x (const file holds 32-bit FP32!)
++ *   - mad.f32 immed  -> mov.u32u32 r_tmp, imm32
++ *   - mad.f16 immed  -> mov.u16u16 hr_tmp, imm16
++ *
++ * Source modifiers (FNEG/FABS) stay on the mad operand so +C and -C share a
++ * single hoisted GPR. No wash or per-thread anchor is needed.
++ */
++
++static bool
++is_hoistable_mad_const(const struct ir3_register *reg)
++{
++   if (reg->flags & IR3_REG_RELATIV)
++      return false;
++   return !!(reg->flags & (IR3_REG_CONST | IR3_REG_IMMED));
++}
++
++static bool
++block_has_preamble_marker(const struct ir3_block *block)
++{
++   foreach_instr (ins, &block->instr_list) {
++      if (ins->opc == OPC_SHPS || ins->opc == OPC_SHPE ||
++          ins->opc == OPC_SHPS_MACRO)
++         return true;
++   }
++   return false;
++}
++
++static struct ir3_block *
++find_dominating_loop_preheader(struct ir3_block *block)
++{
++   struct ir3_block *cur = block->imm_dom;
++   unsigned steps = 0;
++   while (cur && cur->loop_depth > 0 && steps++ < 64)
++      cur = cur->imm_dom;
++
++   if (!cur || cur->loop_depth > 0)
++      return NULL;
++   if (cur->in_early_preamble || block_has_preamble_marker(cur))
++      return NULL;
++   if (!ir3_block_dominates(cur, block))
++      return NULL;
++   return cur;
++}
++
++struct mad_const_hoist_entry {
++   struct ir3_block *preheader;
++   bool is_half;
++   bool is_immed;
++   uint32_t key;
++   struct ir3_instruction *mov;
++};
++
++struct mad_preheader_budget {
++   struct ir3_block *preheader;
++   unsigned hoisted_scalars;
++};
++
++static struct ir3_instruction *
++find_hoisted_const(const struct mad_const_hoist_entry *cache, unsigned len,
++                   struct ir3_block *preheader, bool is_half, bool is_immed,
++                   uint32_t key)
++{
++   for (unsigned i = 0; i < len; i++) {
++      if (cache[i].preheader == preheader && cache[i].is_half == is_half &&
++          cache[i].is_immed == is_immed && cache[i].key == key)
++         return cache[i].mov;
++   }
++   return NULL;
++}
++
++static unsigned *
++get_preheader_budget(struct mad_preheader_budget *budgets, unsigned *len,
++                     unsigned cap, struct ir3_block *preheader)
++{
++   for (unsigned i = 0; i < *len; i++) {
++      if (budgets[i].preheader == preheader)
++         return &budgets[i].hoisted_scalars;
++   }
++   if (*len >= cap)
++      return NULL;
++   budgets[*len].preheader = preheader;
++   budgets[*len].hoisted_scalars = 0;
++   return &budgets[(*len)++].hoisted_scalars;
++}
++
++static struct ir3_instruction *
++hoist_mad_const_to_preheader(struct ir3_block *preheader,
++                             const struct ir3_register *orig, bool is_half,
++                             struct mad_const_hoist_entry *cache,
++                             unsigned *cache_len, unsigned cache_cap,
++                             struct mad_preheader_budget *budgets,
++                             unsigned *budget_len, unsigned budget_cap)
++{
++   bool is_immed = !!(orig->flags & IR3_REG_IMMED);
++   uint32_t key = is_immed ? orig->uim_val : orig->num;
++
++   struct ir3_instruction *existing =
++      find_hoisted_const(cache, *cache_len, preheader, is_half, is_immed, key);
++   if (existing)
++      return existing;
++
++   unsigned *used =
++      get_preheader_budget(budgets, budget_len, budget_cap, preheader);
++   /* Cap hoisted scalars per loop preheader (max 8 scalars = 2 full vec4 or
++    * 1 half vec4) to avoid ever hurting wave occupancy on large kernels.
++    */
++   if (!used || *used >= 8 || *cache_len >= cache_cap)
++      return NULL;
++
++   struct ir3_instruction *mov =
++      ir3_instr_create_at(ir3_before_terminator(preheader), OPC_MOV, 1, 1);
++   struct ir3_register *dst = __ssa_dst(mov);
++   if (is_half)
++      dst->flags |= IR3_REG_HALF;
++
++   if (is_immed) {
++      mov->cat1.src_type = is_half ? TYPE_U16 : TYPE_U32;
++      mov->cat1.dst_type = mov->cat1.src_type;
++      struct ir3_register *src = ir3_src_create(
++         mov, INVALID_REG, IR3_REG_IMMED | (is_half ? IR3_REG_HALF : 0));
++      src->uim_val = orig->uim_val;
++   } else if (is_half) {
++      /* Adreno const file slots always store 32-bit FP32 for float constants.
++       * Use cov.f32f16 (src TYPE_F32 without IR3_REG_HALF -> dst TYPE_F16 with
++       * IR3_REG_HALF) for bit-exact conversion matching hardware mad.f16 hcN.x.
++       */
++      mov->cat1.src_type = TYPE_F32;
++      mov->cat1.dst_type = TYPE_F16;
++      mov->cat1.round = ROUND_EVEN;
++      ir3_src_create(mov, orig->num, IR3_REG_CONST);
++   } else {
++      mov->cat1.src_type = TYPE_F32;
++      mov->cat1.dst_type = TYPE_F32;
++      ir3_src_create(mov, orig->num, IR3_REG_CONST);
++   }
++
++   (*used)++;
++   cache[*cache_len] = (struct mad_const_hoist_entry){
++      .preheader = preheader,
++      .is_half = is_half,
++      .is_immed = is_immed,
++      .key = key,
++      .mov = mov,
++   };
++   (*cache_len)++;
++   return mov;
++}
++
++bool
++ir3_hoist_a7xx_loop_mad_consts(struct ir3 *ir, struct ir3_shader_variant *so)
++{
++   if (so->type != MESA_SHADER_COMPUTE || ir->compiler->gen != 7)
++      return false;
++
++   bool has_candidate = false;
++   foreach_block (block, &ir->block_list) {
++      if (block->loop_depth == 0 || block->in_early_preamble)
++         continue;
++      foreach_instr (instr, &block->instr_list) {
++         if ((instr->opc != OPC_MAD_F32 && instr->opc != OPC_MAD_F16) ||
++             instr->srcs_count < 3)
++            continue;
++         if (instr->dsts[0]->flags & IR3_REG_SHARED)
++            continue;
++         unsigned cnt = 0;
++         for (unsigned i = 0; i < 3; i++) {
++            if (is_hoistable_mad_const(instr->srcs[i]))
++               cnt++;
++         }
++         if (cnt >= 2) {
++            has_candidate = true;
++            break;
++         }
++      }
++      if (has_candidate)
++         break;
++   }
++
++   if (!has_candidate)
++      return false;
++
++   ir3_calc_dominance(ir);
++
++   struct mad_const_hoist_entry cache[64];
++   unsigned cache_len = 0;
++   struct mad_preheader_budget budgets[16];
++   unsigned budget_len = 0;
++   bool progress = false;
++
++   foreach_block (block, &ir->block_list) {
++      if (block->loop_depth == 0 || block->in_early_preamble)
++         continue;
++
++      struct ir3_block *preheader = NULL;
++      bool preheader_checked = false;
++
++      foreach_instr (instr, &block->instr_list) {
++         if ((instr->opc != OPC_MAD_F32 && instr->opc != OPC_MAD_F16) ||
++             instr->srcs_count < 3)
++            continue;
++         if (instr->dsts[0]->flags & IR3_REG_SHARED)
++            continue;
++
++         unsigned const_idx[3];
++         unsigned const_cnt = 0;
++         for (unsigned i = 0; i < 3; i++) {
++            if (is_hoistable_mad_const(instr->srcs[i]))
++               const_idx[const_cnt++] = i;
++         }
++         if (const_cnt < 2)
++            continue;
++
++         if (!preheader_checked) {
++            preheader = find_dominating_loop_preheader(block);
++            preheader_checked = true;
++         }
++         if (!preheader)
++            continue;
++
++         bool is_half = (instr->opc == OPC_MAD_F16);
++
++         /* Reduce const/immed sources down to at most 1.
++          * Order: first reuse already-hoisted operands, then prefer hoisting
++          * src2 (addend c in fma(a,b,c)) > src1 > src0 to maximize reuse and
++          * preserve (rpt) compatibility across sibling vector lanes.
++          */
++         while (const_cnt >= 2) {
++            int pick_pos = -1;
++
++            /* 1. Prefer any const operand already hoisted in this preheader. */
++            for (int k = (int)const_cnt - 1; k >= 0; k--) {
++               struct ir3_register *r = instr->srcs[const_idx[k]];
++               bool is_imm = !!(r->flags & IR3_REG_IMMED);
++               uint32_t key = is_imm ? r->uim_val : r->num;
++               if (find_hoisted_const(cache, cache_len, preheader, is_half,
++                                      is_imm, key)) {
++                  pick_pos = k;
++                  break;
++               }
++            }
++
++            /* 2. Otherwise prefer highest source index (src2 first). */
++            if (pick_pos < 0)
++               pick_pos = (int)const_cnt - 1;
++
++            unsigned src_i = const_idx[pick_pos];
++            struct ir3_register *orig = instr->srcs[src_i];
++            struct ir3_instruction *mov = hoist_mad_const_to_preheader(
++               preheader, orig, is_half, cache, &cache_len, ARRAY_SIZE(cache),
++               budgets, &budget_len, ARRAY_SIZE(budgets));
++            if (!mov)
++               break;
++
++            unsigned keep_mods = orig->flags & IR3_REG_SRC_MODS;
++            orig->flags =
++               keep_mods | IR3_REG_SSA | (is_half ? IR3_REG_HALF : 0);
++            orig->def = mov->dsts[0];
++            orig->num = INVALID_REG;
++            mov->use_count++;
++            progress = true;
++
++            for (unsigned j = (unsigned)pick_pos; j + 1 < const_cnt; j++)
++               const_idx[j] = const_idx[j + 1];
++            const_cnt--;
++         }
++      }
++   }
++
++   return progress;
++}
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -329,6 +329,16 @@
+    physreg_t src;
+ };
+ 
++struct ra_mad_entry {
++   struct ir3_register *srcs[3];
++   uint32_t weight;
++};
++
++struct ra_mad_use_node {
++   uint32_t mad_idx;
++   uint32_t next;
++};
++
+ /* The main context: */
+ 
+ struct ra_ctx {
+@@ -358,6 +368,17 @@
+    struct ra_interval *intervals;
+    struct ra_block_state *blocks;
+ 
++   /* On A7XX compute shaders, full/half GPRs are split into even (.x/.z) and
++    * odd (.y/.w) banks with 2 read ports per bank per cycle. Reading 3 GPR
++    * operands from the same parity bank in a mad.f32/mad.f16 halves throughput.
++    */
++   struct ra_mad_entry *mad_entries;
++   unsigned mad_entries_count;
++   struct ra_mad_use_node *mad_use_nodes;
++   unsigned mad_use_nodes_count;
++   uint32_t *mad_use_head;
++   unsigned mad_use_head_count;
++
+    bool merged_regs;
+ };
+ 
+@@ -1316,13 +1337,234 @@
+    reg->merge_set->preferred_reg = physreg - reg->merge_set_offset;
+ }
+ 
++static bool
++is_a7xx_3gpr_mad(const struct ir3_instruction *instr)
++{
++   if (instr->opc != OPC_MAD_F32 && instr->opc != OPC_MAD_F16)
++      return false;
++   if (instr->srcs_count < 3)
++      return false;
++
++   struct ir3_register *defs[3];
++   unsigned half_flag = 0;
++   for (unsigned i = 0; i < 3; i++) {
++      struct ir3_register *src = instr->srcs[i];
++      if (!ra_reg_is_src(src))
++         return false;
++      struct ir3_register *def = src->def;
++      if (def->flags & (IR3_REG_SHARED | IR3_REG_ARRAY))
++         return false;
++      if (i == 0)
++         half_flag = def->flags & IR3_REG_HALF;
++      else if ((def->flags & IR3_REG_HALF) != half_flag)
++         return false;
++      defs[i] = def;
++   }
++
++   if (defs[0] == defs[1] && defs[1] == defs[2])
++      return false;
++
++   return true;
++}
++
++static void
++ra_init_mad_bank_info(struct ra_ctx *ctx, struct ir3 *ir)
++{
++   if (ctx->stage != MESA_SHADER_COMPUTE || ctx->compiler->gen != 7)
++      return;
++
++   unsigned mad_count = 0;
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         if (is_a7xx_3gpr_mad(instr))
++            mad_count++;
++      }
++   }
++
++   if (mad_count == 0)
++      return;
++
++   ctx->mad_entries = rzalloc_array(ctx, struct ra_mad_entry, mad_count);
++   ctx->mad_use_nodes =
++      rzalloc_array(ctx, struct ra_mad_use_node, mad_count * 3 + 1);
++   ctx->mad_use_head_count = ctx->live->definitions_count;
++   ctx->mad_use_head = rzalloc_array(ctx, uint32_t, ctx->mad_use_head_count);
++   ctx->mad_use_nodes_count = 1; /* 0 is end-of-list sentinel */
++
++   foreach_block (block, &ir->block_list) {
++      uint32_t weight =
++         (block->loop_depth > 0) ? (1u << MIN2(block->loop_depth + 1, 5u)) : 1u;
++      foreach_instr (instr, &block->instr_list) {
++         if (!is_a7xx_3gpr_mad(instr))
++            continue;
++
++         uint32_t idx = ctx->mad_entries_count++;
++         struct ra_mad_entry *entry = &ctx->mad_entries[idx];
++         entry->weight = weight;
++
++         for (unsigned i = 0; i < 3; i++) {
++            struct ir3_register *def = instr->srcs[i]->def;
++            entry->srcs[i] = def;
++
++            bool dup = false;
++            for (unsigned j = 0; j < i; j++) {
++               if (entry->srcs[j] == def) {
++                  dup = true;
++                  break;
++               }
++            }
++            if (dup || def->name >= ctx->mad_use_head_count)
++               continue;
++
++            uint32_t node_idx = ctx->mad_use_nodes_count++;
++            ctx->mad_use_nodes[node_idx].mad_idx = idx;
++            ctx->mad_use_nodes[node_idx].next = ctx->mad_use_head[def->name];
++            ctx->mad_use_head[def->name] = node_idx;
++         }
++      }
++   }
++}
++
++static int
++ra_reg_known_parity(const struct ra_ctx *ctx, struct ir3_register *def,
++                    const struct ir3_register *cur_dst,
++                    const struct ir3_merge_set *cur_set,
++                    unsigned cur_is_half, unsigned cur_parity,
++                    unsigned cur_base_parity)
++{
++   if (def == cur_dst)
++      return (int)cur_parity;
++
++   if (cur_set && def->merge_set == cur_set &&
++       !!(def->flags & IR3_REG_HALF) == cur_is_half) {
++      unsigned elem_sz = cur_is_half ? 1u : 2u;
++      return (int)(cur_base_parity ^ ((def->merge_set_offset / elem_sz) & 1u));
++   }
++
++   if (def->name < ctx->live->definitions_count) {
++      const struct ra_interval *interval = &ctx->intervals[def->name];
++      if (interval->interval.inserted) {
++         physreg_t pr = ra_interval_get_physreg(interval);
++         return (int)(ra_physreg_to_num(pr, def->flags) & 1u);
++      }
++   }
++
++   if (def->num != INVALID_REG)
++      return (int)(ra_reg_get_num(def) & 1u);
++
++   if (def->merge_set && def->merge_set->preferred_reg != (physreg_t)~0) {
++      physreg_t pr = def->merge_set->preferred_reg + def->merge_set_offset;
++      return (int)(ra_physreg_to_num(pr, def->flags) & 1u);
++   }
++
++   return -1;
++}
++
++static void
++ra_accum_mad_parity_costs(const struct ra_ctx *ctx,
++                          const struct ir3_register *member,
++                          const struct ir3_register *cur_dst,
++                          const struct ir3_merge_set *cur_set,
++                          unsigned cur_is_half, unsigned dst_off_parity,
++                          bool for_merge_set, uint64_t hard_cost[2],
++                          uint64_t soft_cost[2])
++{
++   if (member->name >= ctx->mad_use_head_count)
++      return;
++
++   for (uint32_t node = ctx->mad_use_head[member->name]; node;
++        node = ctx->mad_use_nodes[node].next) {
++      const struct ra_mad_entry *m =
++         &ctx->mad_entries[ctx->mad_use_nodes[node].mad_idx];
++
++      for (unsigned p = 0; p < 2; p++) {
++         unsigned base_p = for_merge_set ? p : (p ^ dst_off_parity);
++         unsigned dst_p = for_merge_set ? (p ^ dst_off_parity) : p;
++         unsigned known = 0, even_cnt = 0, odd_cnt = 0;
++
++         for (unsigned s = 0; s < 3; s++) {
++            int sp = ra_reg_known_parity(ctx, m->srcs[s], cur_dst, cur_set,
++                                         cur_is_half, dst_p, base_p);
++            if (sp >= 0) {
++               known++;
++               if (sp == 0)
++                  even_cnt++;
++               else
++                  odd_cnt++;
++            }
++         }
++
++         if (known == 3) {
++            if (even_cnt == 3 || odd_cnt == 3)
++               hard_cost[p] += m->weight;
++         } else if (known == 2) {
++            if (even_cnt == 2 || odd_cnt == 2)
++               soft_cost[p] += m->weight;
++         }
++      }
++   }
++}
++
++/* Returns preferred parity (0 = even, 1 = odd) for the candidate position of
++ * `dst` (or its merge_set base when `for_merge_set` is true), or -1 if neutral.
++ * When `hard_pref_out` is non-NULL, writes the parity strictly preferred by
++ * hard 3-way conflicts (or -1 if hard costs tie).
++ */
++static int
++ra_pick_mad_pref_parity(const struct ra_ctx *ctx, const struct ra_file *file,
++                        const struct ir3_register *dst, bool for_merge_set,
++                        int *hard_pref_out)
++{
++   if (hard_pref_out)
++      *hard_pref_out = -1;
++
++   if (!ctx->mad_use_head || file == &ctx->shared ||
++       (dst->flags & (IR3_REG_SHARED | IR3_REG_ARRAY)))
++      return -1;
++
++   unsigned is_half = !!(dst->flags & IR3_REG_HALF);
++   unsigned elem_sz = is_half ? 1u : 2u;
++   const struct ir3_merge_set *cur_set =
++      (dst->merge_set && dst->merge_set->preferred_reg == (physreg_t)~0)
++         ? dst->merge_set
++         : NULL;
++   unsigned dst_off_parity =
++      cur_set ? ((dst->merge_set_offset / elem_sz) & 1u) : 0u;
++
++   uint64_t hard_cost[2] = {0, 0};
++   uint64_t soft_cost[2] = {0, 0};
++
++   if (cur_set) {
++      for (unsigned i = 0; i < cur_set->regs_count; i++) {
++         const struct ir3_register *member = cur_set->regs[i];
++         if (!!(member->flags & IR3_REG_HALF) != is_half)
++            continue;
++         ra_accum_mad_parity_costs(ctx, member, dst, cur_set, is_half,
++                                   dst_off_parity, for_merge_set, hard_cost,
++                                   soft_cost);
++      }
++   } else {
++      ra_accum_mad_parity_costs(ctx, dst, dst, NULL, is_half, 0u, false,
++                                hard_cost, soft_cost);
++   }
++
++   if (hard_pref_out && hard_cost[0] != hard_cost[1])
++      *hard_pref_out = (hard_cost[1] < hard_cost[0]) ? 1 : 0;
++
++   uint64_t total0 = hard_cost[0] * 16 + soft_cost[0];
++   uint64_t total1 = hard_cost[1] * 16 + soft_cost[1];
++   if (total0 == total1)
++      return -1;
++   return (total1 < total0) ? 1 : 0;
++}
++
+ /* Try to find free space for a register without shuffling anything. This uses
+  * a round-robin algorithm to reduce false dependencies.
+  */
+ static physreg_t
+ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+               struct ir3_register *dst, unsigned file_size, unsigned size,
+-              unsigned alignment)
++              unsigned alignment, bool for_merge_set)
+ {
+    /* This can happen if we create a very large merge set. Just bail out in that
+     * case.
+@@ -1333,10 +1575,15 @@
+    BITSET_WORD *available =
+       is_early_clobber(dst) ? file->available_to_evict : file->available;
+ 
++   int pref_parity =
++      ra_pick_mad_pref_parity(ctx, file, dst, for_merge_set, NULL);
++
+    unsigned start = align(file->start, alignment);
+    if (start + size > file_size)
+       start = 0;
+    unsigned candidate = start;
++   physreg_t fallback = (physreg_t)~0;
++   physreg_t min_pref = (physreg_t)~0;
+    do {
+       bool is_available = true;
+       for (unsigned i = 0; i < size; i++) {
+@@ -1352,8 +1599,25 @@
+       }
+ 
+       if (is_available) {
+-         file->start = (candidate + size) % file_size;
+-         return candidate;
++         if (pref_parity < 0) {
++            file->start = (candidate + size) % file_size;
++            return candidate;
++         }
++
++         unsigned cand_parity = ra_physreg_to_num(candidate, dst->flags) & 1u;
++         if (cand_parity == (unsigned)pref_parity) {
++            if (fallback == (physreg_t)~0 ||
++                (candidate > fallback &&
++                 candidate <= fallback + 2 * alignment)) {
++               file->start = (candidate + size) % file_size;
++               return candidate;
++            }
++            if (candidate < min_pref) {
++               min_pref = candidate;
++            }
++         } else if (fallback == (physreg_t)~0) {
++            fallback = candidate;
++         }
+       }
+ 
+       candidate += alignment;
+@@ -1361,6 +1625,12 @@
+          candidate = 0;
+    } while (candidate != start);
+ 
++   physreg_t chosen = (min_pref != (physreg_t)~0) ? min_pref : fallback;
++   if (chosen != (physreg_t)~0) {
++      file->start = (chosen + size) % file_size;
++      return chosen;
++   }
++
+    return (physreg_t)~0;
+ }
+ 
+@@ -1510,8 +1780,14 @@
+     */
+    if (ir3_instr_is_rpt(reg->instr) && rpt_has_unique_merge_set(reg->instr)) {
+       physreg_t src_reg = try_allocate_src(ctx, file, reg);
+-      if (src_reg != (physreg_t)~0)
+-         return src_reg;
++      if (src_reg != (physreg_t)~0) {
++         int hard_pref = -1;
++         ra_pick_mad_pref_parity(ctx, file, reg, false, &hard_pref);
++         if (hard_pref < 0 ||
++             (ra_physreg_to_num(src_reg, reg->flags) & 1u) ==
++                (unsigned)hard_pref)
++            return src_reg;
++      }
+    }
+ 
+    /* If this register is a subset of a merge set which we have not picked a
+@@ -1523,7 +1799,7 @@
+        size < reg->merge_set->size) {
+       physreg_t best_reg = find_best_gap(ctx, file, reg, file_size,
+                                          reg->merge_set->size,
+-                                         reg->merge_set->alignment);
++                                         reg->merge_set->alignment, true);
+       if (best_reg != (physreg_t)~0u) {
+          best_reg += reg->merge_set_offset;
+          return best_reg;
+@@ -1537,12 +1813,27 @@
+     */
+    if (is_sfu(reg->instr) || is_alu(reg->instr)) {
+       physreg_t src_reg = try_allocate_src(ctx, file, reg);
+-      if (src_reg != (physreg_t)~0)
++      if (src_reg != (physreg_t)~0) {
++         if (is_sfu(reg->instr))
++            return src_reg;
++         int hard_pref = -1;
++         ra_pick_mad_pref_parity(ctx, file, reg, false, &hard_pref);
++         if (hard_pref < 0 ||
++             (ra_physreg_to_num(src_reg, reg->flags) & 1u) ==
++                (unsigned)hard_pref)
++            return src_reg;
++         physreg_t gap_reg = find_best_gap(ctx, file, reg, file_size, size,
++                                           reg_elem_size(reg), false);
++         if (gap_reg != (physreg_t)~0u &&
++             (ra_physreg_to_num(gap_reg, reg->flags) & 1u) ==
++                (unsigned)hard_pref)
++            return gap_reg;
+          return src_reg;
++      }
+    }
+ 
+-   physreg_t best_reg =
+-      find_best_gap(ctx, file, reg, file_size, size, reg_elem_size(reg));
++   physreg_t best_reg = find_best_gap(ctx, file, reg, file_size, size,
++                                      reg_elem_size(reg), false);
+    if (best_reg != (physreg_t)~0u) {
+       return best_reg;
+    }
+@@ -2924,6 +3215,8 @@
+ 
+    ctx->full.start = ctx->half.start = ctx->shared.start = 0;
+ 
++   ra_init_mad_bank_info(ctx, v->ir);
++
+    foreach_block (block, &v->ir->block_list)
+       handle_block(ctx, block);
+ 
