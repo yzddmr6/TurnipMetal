@@ -129,6 +129,8 @@ CASE("capability.families") {
     for (MTLGPUFamily family : common) expect([device supportsFamily:family], @"not of the family Common%ld", long(family - 3000));
     expect(![device supportsFamily:MTLGPUFamilyMetal4] || [device supportsFamily:MTLGPUFamilyMetal3], @"Metal4 without Metal3");
     require([device supportsFamily:MTLGPUFamilyMac2], @"not of the family Mac2, without which WebGPU and ANGLE do not start");
+    for (MTLGPUFamily family : {MTLGPUFamily(4001), MTLGPUFamily(4002)})
+        expect([device supportsFamily:family], @"Mac2 without MacCatalyst%ld", long(family - 4000));
     expect(device.maxThreadsPerThreadgroup.width >= 1024, @"%lu threads in a group; Mac2 has 1024", device.maxThreadsPerThreadgroup.width);
     expect(device.maxBufferLength >= 256 << 20 && device.recommendedMaxWorkingSetSize >= 1ull << 30, @"buffers up to %lu bytes, a working set of %llu",
            device.maxBufferLength, device.recommendedMaxWorkingSetSize);
