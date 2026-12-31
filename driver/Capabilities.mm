@@ -5,7 +5,10 @@
 #import "Texture.h"
 
 #include <algorithm>
+#include <dlfcn.h>
+#include <ptrauth.h>
 #include <stdlib.h>
+#include <string.h>
 
 namespace {
 
@@ -53,6 +56,20 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
     };
 }
 
+// MetalFX gates temporal scaling on Apple7 even though this GPU runs it; Apple4-7 cannot be claimed globally because tile shaders lack
+// features Apple4 requires. Match only those two class queries so other callers (including frame interpolation) and WindowServer keep NO.
+bool asksForTemporalScaler(const void *caller) {
+    if (!strcmp(getprogname(), "WindowServer")) return false;
+#if __has_feature(ptrauth_calls)
+    caller = ptrauth_strip(caller, ptrauth_key_return_address);
+#endif
+    Dl_info image{};
+    return dladdr(caller, &image) && image.dli_fname && image.dli_sname &&
+           !strcmp(image.dli_fname, "/System/Library/Frameworks/MetalFX.framework/Versions/A/MetalFX") &&
+           (!strcmp(image.dli_sname, "+[MTLFXTemporalScalerDescriptor supportsDevice:]") ||
+            !strcmp(image.dli_sname, "+[MTLFXTemporalScalerDescriptor supportsMetal4FX:]"));
+}
+
 }  // namespace
 
 @implementation AdrenoDevice (Capabilities)
@@ -60,7 +77,10 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)featureProfile { return macFeatureProfile; }
 - (void)initLimits { *const_cast<MTLDeviceLimits *>(self.limits) = limitsFor(_gpu); }
 
-- (BOOL)supportsFamily:(MTLGPUFamily)family { return std::ranges::find(families, family) != std::end(families); }
+- (BOOL)supportsFamily:(MTLGPUFamily)family {
+    if (family == MTLGPUFamilyApple7) return asksForTemporalScaler(__builtin_return_address(0));
+    return std::ranges::find(families, family) != std::end(families);
+}
 
 - (BOOL)supportsFeatureSet:(NSUInteger)set {
     // MTLFeatureSet_iOS_GPUFamily1_v1 to iOS_GPUFamily5_v1 are Apple families at a system version; 10000 up are the Mac's.

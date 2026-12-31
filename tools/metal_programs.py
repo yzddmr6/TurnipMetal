@@ -44,8 +44,9 @@ def main():
     with ThreadPoolExecutor(int(os.environ.get('JOBS', '4'))) as pool:
         objects = dict(zip(sources, pool.map(compile_unit, sources)))
     for name, used in PROGRAMS.items():
+        frameworks = FRAMEWORKS + (('MetalFX',) if name == 'metal-conformance' else ())
         run(LD, '-arch', 'arm64e', '-platform_version', 'macos', '26.0', '26.1', '-syslibroot', SDK, '-o', output / name,
-            *(objects[source] for source in used), *(a for f in FRAMEWORKS for a in ('-framework', f)), '-lobjc', '-lc++', '-lSystem')
+            *(objects[source] for source in used), *(a for f in frameworks for a in ('-framework', f)), '-lobjc', '-lc++', '-lSystem')
         run('rcodesign', 'sign', '--config-file', '/dev/null', output / name)
 
 
