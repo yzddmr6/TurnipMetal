@@ -13,8 +13,9 @@ void update(AdrenoTexture *texture, MTLSparseTextureMappingMode mode, MTLRegion 
     SparseTiles &tiles = *texture->_sparse;
     AdrenoHeap *const heap = (AdrenoHeap *)texture->_heap;
     // The levels of the tail get their memory together, whichever of them is named.
-    if (texture->_firstLevel + level >= tiles.tail.firstLevel) {
-        level = tiles.tail.firstLevel - texture->_firstLevel;
+    const NSUInteger first = texture.firstMipmapInTail;
+    if (level >= first) {
+        level = first;
         region = MTLRegionMake2D(0, 0, tiles.tail.tiles, 1);
     }
     for (const adreno::Tile &tile : [texture tilesOf:region level:level slice:slice]) {
@@ -121,8 +122,13 @@ void update(AdrenoTexture *texture, MTLSparseTextureMappingMode mode, MTLRegion 
     AdrenoTexture *const source = (AdrenoTexture *)sourceTexture, *const destination = (AdrenoTexture *)destinationTexture;
     if (source && destination && source->_heap != destination->_heap) return [self refuse:_cmd];
     [self change:{source, destination} by:^{
-        const auto from = [source tilesOf:{sourceOrigin, size} level:sourceLevel slice:sourceSlice];
-        const auto to = [destination tilesOf:{destinationOrigin, size} level:destinationLevel slice:destinationSlice];
+        // Packed levels share a tile row. Keep the requested span on each
+        // view and let tilesOf: reject levels outside that view as usual.
+        const auto mappedLevel = [](AdrenoTexture *texture, NSUInteger level) {
+            return level < texture.mipmapLevelCount ? std::min(level, texture.firstMipmapInTail) : level;
+        };
+        const auto from = [source tilesOf:{sourceOrigin, size} level:mappedLevel(source, sourceLevel) slice:sourceSlice];
+        const auto to = [destination tilesOf:{destinationOrigin, size} level:mappedLevel(destination, destinationLevel) slice:destinationSlice];
         for (size_t i = 0; i < std::min(from.size(), to.size()); i++) {
             const TilePlace place = source->_sparse->placeOf(from[i]);
             if (!place.memory || destination->_sparse->placeOf(to[i]).memory) continue;

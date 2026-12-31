@@ -296,7 +296,11 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
 }
 
 - (std::vector<adreno::Tile>)tilesOf:(const MTLRegion &)region level:(NSUInteger)level slice:(NSUInteger)slice {
-    return _sparse->within(region, _firstLevel + level, _firstSlice + slice);
+    // A view starting inside the packed tail exposes that row at level 0.
+    // Keep the parent's tile keys, including the selected slice and X range.
+    if (level >= _shape.levels) return {};
+    const NSUInteger parentLevel = level ? _firstLevel + level : std::min<NSUInteger>(_firstLevel, _sparse->tail.firstLevel);
+    return _sparse->within(region, parentLevel, _firstSlice + slice);
 }
 
 - (bool)findMemory {
@@ -788,8 +792,14 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (MTLTextureSparseTier)sparseTextureTier { return _sparse ? MTLTextureSparseTier1 : MTLTextureSparseTierNone; }
 - (BOOL)isSparse { return _sparse != nullptr; }
-- (NSUInteger)firstMipmapInTail { return _sparse ? std::max<NSUInteger>(_sparse->tail.firstLevel, _firstLevel) - _firstLevel : 0; }
-- (NSUInteger)tailSizeInBytes { return _sparse ? _sparse->tail.tiles * _sparse->tileBytes : 0; }
+- (NSUInteger)firstMipmapInTail {
+    if (!_sparse) return 0;
+    const NSUInteger first = std::max<NSUInteger>(_sparse->tail.firstLevel, _firstLevel);
+    return std::min(first - _firstLevel, _shape.levels);
+}
+- (NSUInteger)tailSizeInBytes {
+    return _sparse && _sparse->tail.firstLevel < _firstLevel + _shape.levels ? _sparse->tail.tiles * _sparse->tileBytes : 0;
+}
 - (NSUInteger)allocatedSize {
     if (!_sparse) return super.allocatedSize;
     std::lock_guard lock(_device->_sparseLock);

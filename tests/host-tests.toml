@@ -125,3 +125,8 @@ run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/build_trees.py"
 name = "available"
 paths = ["tests/available.py", "tools/"]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/available.py"
+
+[[test]]
+name = "sparse-tail"
+paths = ["driver/Texture.mm", "driver/Sparse.mm", "driver/ResourceStateEncoder.mm", "driver/metal4/Queue4.mm", "tests/sparse_tail.py", "tests/sparse_tail.cpp"]
+run = 'python3 tests/sparse_tail.py .'
