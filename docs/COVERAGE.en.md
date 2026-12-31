@@ -186,7 +186,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Dedicated compilation contexts | ✅ | | | `metal4.compiler`, `metal4.dynamic-libraries`, `metal4.linked-functions` |
 | Pipeline dataset serialization | ✅ | | | `archives.metal4`, `archives.script` |
 | Flexible render pipeline state | ✅ | | | `metal4.pipelines-finished-later` |
-| Color attachment mapping | ✅ | | | `metal4.color-attachment-map` |
+| Color attachment mapping | ✅ | | | `metal4.color-attachment-map`, `tile.color-attachment-map` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
 

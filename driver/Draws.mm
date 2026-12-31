@@ -437,6 +437,7 @@ void Draws::dispatchThreadsPerTile(MTLSize threads) {
                        sizeof run.record, &run.record);
     adreno::dispatchTiles(_commands, arguments.tiles, arguments.threads, run.dispatch.threadgroupBytes);
     if (_pipeline->_drawing) {
+        placeColors();                                 // as the pass has them, not by the map of the draws before it
         adreno::drawBehindTiles(_commands, _pipeline->_drawing, {_pass.width(), _pass.height(), _pass.layers()});
         _bound = VK_NULL_HANDLE;
     }

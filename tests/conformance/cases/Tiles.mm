@@ -740,6 +740,51 @@ CASE("tile.parallel-encoders") {
     expectPixels(image, @"three times", ^Color(int, int) { return {18, 18, 18, 18}; });
 }
 
+CASE("tile.color-attachment-map") {
+    // The encoder's map is for pipelines that ask for it. A tile function between their draws names the attachments of the pass itself, also one
+    // that no draw goes to. Kernels of some GPUs cannot write this format, and a draw behind the function does it for them.
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+struct Two { float4 zero [[color(0)]], one [[color(1)]]; };
+struct Pixel { float4 zero [[color(0)]], two [[color(2)]]; };
+fragment Two f(constant float4 *colors [[buffer(0)]]) { return {colors[0], colors[1]}; }
+kernel void mark(imageblock<Pixel, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]]) {
+    Pixel pixel = block.read(at);
+    pixel.zero.z = 1;
+    pixel.two.xy = float2(1);
+    block.write(pixel, at);
+}
+)metal"]);
+    const MTLPixelFormat format = MTLPixelFormatB5G6R5Unorm;
+    MTL4RenderPipelineDescriptor *descriptor = render4(functions, format);
+    descriptor.colorAttachments[1].pixelFormat = format;
+    descriptor.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+    id<MTLRenderPipelineState> mapped = made(descriptor), marks = tilePipeline(functions, @"mark", {format, format, format});
+    std::vector<id<MTLTexture>> images;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.supportColorAttachmentMapping = YES;
+    for (NSUInteger i = 0; i < 3; i++) {
+        images.push_back(target(64, 64, format));
+        pass.colorAttachments[i].texture = images[i];
+        pass.colorAttachments[i].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+    }
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        MTLLogicalToPhysicalColorAttachmentMap *swapped = [MTLLogicalToPhysicalColorAttachmentMap new];
+        [swapped setPhysicalIndex:1 forLogicalIndex:0];
+        [swapped setPhysicalIndex:0 forLogicalIndex:1];
+        [encoder setColorAttachmentMap:swapped];
+        [encoder setFragmentBytes:(const float[]){1, 0, 0, 1, 0, 1, 0, 1} length:32 atIndex:0];
+        draw(encoder, mapped);
+        dispatchTiles(encoder, marks);
+        [encoder setScissorRect:{0, 0, 32, 64}];
+        [encoder setFragmentBytes:(const float[]){1, 1, 1, 1, 1, 0, 1, 1} length:32 atIndex:0];
+        draw(encoder, mapped);
+    });
+    expectPixels(images[0], @"attachment 0", ^Color(int x, int) { return x < 32 ? Color{1, 0, 1, 1} : Color{0, 1, 1, 1}; });
+    expectPixels(images[1], @"attachment 1", ^Color(int x, int) { return x < 32 ? Color{1, 1, 1, 1} : Color{1, 0, 0, 1}; });
+    expectPixels(images[2], @"attachment 2", ^Color(int, int) { return {1, 1, 0, 1}; });
+}
+
 CASE("tile.metal-4") {
     // A pass in two command buffers, with a tile function in either.
     id<MTLLibrary> functions = library([everywhere stringByAppendingString:steps]);

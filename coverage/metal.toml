@@ -134,7 +134,7 @@ apple7 = [
   { name = "Dedicated compilation contexts", status = "tested", cases = ["metal4.compiler", "metal4.dynamic-libraries", "metal4.linked-functions"] },
   { name = "Pipeline dataset serialization", status = "tested", cases = ["archives.metal4", "archives.script"] },
   { name = "Flexible render pipeline state", status = "tested", cases = ["metal4.pipelines-finished-later"] },
-  { name = "Color attachment mapping", status = "tested", cases = ["metal4.color-attachment-map"] },
+  { name = "Color attachment mapping", status = "tested", cases = ["metal4.color-attachment-map", "tile.color-attachment-map"] },
   { name = "Machine learning encoding", status = "untested", en = "No case makes a machine learning encoder.", zh = "没有用例创建机器学习编码器。" },
   { name = "Tensors", status = "partial", cases = ["tensors.bytes", "tensors.types", "tensors.shader", "tensors.sliced", "tensors.of-a-pointer", "tensors.copied", "tensors.refused"], en = "Tensors of more than one plane are refused.", zh = "不支持多平面的张量。" },
   { name = "Performance counter heaps", status = "tested", cases = ["metal4.timestamps"] },

@@ -186,7 +186,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Dedicated compilation contexts | ✅ | | | `metal4.compiler`、`metal4.dynamic-libraries`、`metal4.linked-functions` |
 | Pipeline dataset serialization | ✅ | | | `archives.metal4`、`archives.script` |
 | Flexible render pipeline state | ✅ | | | `metal4.pipelines-finished-later` |
-| Color attachment mapping | ✅ | | | `metal4.color-attachment-map` |
+| Color attachment mapping | ✅ | | | `metal4.color-attachment-map`、`tile.color-attachment-map` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
 
