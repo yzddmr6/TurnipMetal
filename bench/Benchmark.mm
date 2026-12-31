@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Where the time of Metal work goes, through the public API.
 //
-//   metal-bench [--plain] [submits | encoding | passes | layers | meshes | memory | pipelines]...
+//   metal-bench [--plain] [submits | events | encoding | passes | layers | meshes | memory | pipelines]...
 //   metal-bench --compare BEFORE.txt AFTER.txt
 //
 // Without a section all of them run. A line has a name, the median, the 5th and 95th percentiles and the number of samples; with
@@ -289,6 +289,76 @@ void submits() {
         busy.print(rhythm + "GPU", 1e6, "us");
         wake.print(rhythm + "GPU end to return", 1e6, "us");
         cpu.print(rhythm + "CPU of the process", 1e6, "us");
+    }
+}
+
+// ---- events: what a shared event takes from the CPU to the GPU and back, and from one queue to another
+
+void events() {
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    if (!event) quit(@"no shared event");
+    MTLSharedEventListener *listener = [MTLSharedEventListener new];
+    id<MTLCommandQueue> other = [device newCommandQueue];
+    id<MTLComputePipelineState> state = computePipeline(function(@"touch"));
+    id<MTLBuffer> words = buffer(256);
+    auto dispatch = [&](id<MTLCommandBuffer> commands) {
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:state];
+        [encoder setBuffer:words offset:0 atIndex:0];
+        [encoder dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [encoder endEncoding];
+    };
+    uint64_t value = 0;
+    for (useconds_t pause : {0u, 8333u}) {                 // as submits() does
+        const std::string rhythm = pause ? "event once a frame, " : "event back to back, ";
+        Samples waited, told, signalling, between;
+        for (int i = 0; i < (pause ? 300 : 3000); i++) {
+            @autoreleasepool {
+                for (bool tells : {false, true}) {         // the GPU waits for the CPU's value already, and answers with the next
+                    id<MTLCommandBuffer> commands = [queue commandBuffer];
+                    [commands encodeWaitForEvent:event value:value + 1];
+                    [commands encodeSignalEvent:event value:value + 2];
+                    [commands commit];
+                    dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+                    if (tells)
+                        [event notifyListener:listener atValue:value + 2 block:^(id<MTLSharedEvent>, uint64_t) {
+                            dispatch_semaphore_signal(answered);
+                        }];
+                    const double began = now();
+                    event.signaledValue = value + 1;
+                    const bool came = tells ? !dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))
+                                            : [event waitUntilSignaledValue:value + 2 timeoutMS:1000];
+                    const double ended = now();
+                    if (!came) quit(@"the GPU did not answer a shared event");
+                    (tells ? told : waited).add(ended - began);
+                    [commands waitUntilCompleted];
+                    value += 2;
+                }
+                const double began = now();
+                id<MTLCommandBuffer> signals = [queue commandBuffer];
+                dispatch(signals);
+                [signals encodeSignalEvent:event value:++value];
+                [signals commit];
+                [signals waitUntilCompleted];
+                signalling.add(now() - began);
+
+                id<MTLCommandBuffer> first = [queue commandBuffer], second = [other commandBuffer];
+                [second encodeWaitForEvent:event value:++value];
+                dispatch(second);
+                [second commit];
+                dispatch(first);
+                [first encodeSignalEvent:event value:value];
+                [first commit];
+                [second waitUntilCompleted];
+                [first waitUntilCompleted];                // its times come with its own completion, which may be a moment later
+                between.add(second.GPUStartTime - first.GPUEndTime);
+            }
+            if (pause) usleep(pause);
+        }
+        waited.print(rhythm + "CPU to GPU to CPU", 1e6, "us");
+        told.print(rhythm + "CPU to GPU to a listener", 1e6, "us");
+        signalling.print(rhythm + "submit that signals, total", 1e6, "us");
+        between.print(rhythm + "queue to queue", 1e6, "us");
     }
 }
 
@@ -901,11 +971,12 @@ int main(int argc, char **argv) {
             pipelines(uint32_t(strtoul(seed, nullptr, 10)), "another process");
             return 0;
         }
-        if (sections.empty()) sections = {"submits", "encoding", "passes", "layers", "meshes", "memory", "pipelines"};
+        if (sections.empty()) sections = {"submits", "events", "encoding", "passes", "layers", "meshes", "memory", "pipelines"};
         if (!plain) printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
         for (const std::string &section : sections) {
             clockCheck();
             if (section == "submits") submits();
+            else if (section == "events") events();
             else if (section == "encoding") encoding();
             else if (section == "passes") passes();
             else if (section == "layers") layers();
