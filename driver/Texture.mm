@@ -12,7 +12,8 @@
 namespace {
 
 constexpr uint64_t linearModifier = 0, compressedModifier = 5ull << 56 | 1;     // DRM_FORMAT_MOD_LINEAR and _QCOM_COMPRESSED
-constexpr MTLTextureUsage writtenByShaders = MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic, written = MTLTextureUsageRenderTarget | writtenByShaders;
+constexpr MTLTextureUsage writtenByShaders = MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic | MTLTextureUsageBlockWritesOnly;
+constexpr MTLTextureUsage written = MTLTextureUsageRenderTarget | writtenByShaders;
 
 VkImageViewType viewType(MTLTextureType type, bool storage) {
     switch (type) {

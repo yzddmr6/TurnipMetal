@@ -222,6 +222,10 @@ typedef struct {
 @property (nonatomic) float minLOD;                    // among the levels of the texture that is viewed
 @end
 
+// Shaders write the texture, by its name with slices of an imageblock only. Core Animation asks for it instead of
+// MTLTextureUsageShaderWrite. The name is the one in -[MTLTextureDescriptor description] of macOS 27.3.1.
+constexpr MTLTextureUsage MTLTextureUsageBlockWritesOnly = 0x10000;
+
 @interface MTLSharedTextureHandle (SPI)
 - (nullable instancetype)initWithIOSurface:(IOSurfaceRef)surface label:(nullable NSString *)label;
 @end

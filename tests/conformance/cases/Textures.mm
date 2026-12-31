@@ -690,6 +690,41 @@ kernel void run(texture2d<uint, access::write> image [[texture(0)]], uint2 at [[
         for (uint32_t texel : read<uint32_t>(others[i])) require(texel == i + 1, @"texture %u of %lu holds %u, not %u", i, count, texel, i + 1);
 }
 
+CASE("texture.block-writes-only") {
+    // The usage by which Core Animation has its shaders write a texture from imageblocks. Every level takes them.
+    constexpr MTLTextureUsage blockWritesOnly = 0x10000;   // MTLTextureUsageBlockWritesOnly where Metal describes a descriptor
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+struct Pixel { half4 color; };
+kernel void run(imageblock<Pixel, imageblock_layout_explicit> block, texture2d<half, access::write> image [[texture(0)]],
+                constant uint &chosen [[buffer(0)]], ushort2 at [[thread_position_in_threadgroup]],
+                ushort2 group [[threadgroup_position_in_grid]], ushort thread_index [[thread_index_in_threadgroup]]) {
+    const ushort2 corner = group * ushort2(8), pixel = corner + at;
+    threadgroup_imageblock Pixel *mine = block.data(at);
+    mine->color = half4(pixel.x, pixel.y, chosen + 1, 255) / half(255);
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    if (thread_index != 0) return;
+    const threadgroup_imageblock Pixel *first = block.data(ushort2(0));
+    image.write(block.slice(first->color), corner, ushort(chosen));
+}
+)metal");
+    for (MTLPixelFormat format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float}) {      // those it was seen to ask for
+        MTLTextureDescriptor *descriptor = textureDescriptor(format, 64, 32, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | blockWritesOnly);
+        descriptor.mipmapLevelCount = 3;
+        id<MTLTexture> image = texture(descriptor);
+        compute(^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setComputePipelineState:state];
+            [encoder setTexture:image atIndex:0];
+            for (uint32_t level = 0; level < 3; level++) {
+                [encoder setBytes:&level length:4 atIndex:0];
+                [encoder dispatchThreadgroups:MTLSizeMake(8u >> level, 4u >> level, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+        });
+        for (int level = 0; level < 3; level++)
+            expectPixels(colors(image, NSUInteger(level)), 64 >> level, [NSString stringWithFormat:@"pixel format %lu, level %d", format, level],
+                         ^Color(int x, int y) { return {float(x) / 255, float(y) / 255, float(level + 1) / 255, 1}; }, 0.002f);
+    }
+}
+
 CASE("texture.usage-left-open") {
     // It is everything, and the texture says so: Core Image draws into nothing that does not say that shaders write it.
     MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatBGRA8Unorm, 16, 16);
