@@ -28,6 +28,7 @@ uint32_t tenBit(uint32_t texel) {
               level:(NSUInteger)level
               slice:(NSUInteger)slice
           toTexture:(bool)toTexture {
+    if (self.storageMode == MTLStorageModeMemoryless) return logRefusal(@"CPU access to a memoryless attachment");
     format::Info info = format::info(_shape.pixelFormat);
     const format::Coded *coded = info.blockBytes ? nullptr : format::coded(_shape.pixelFormat);
     if (coded && coded->second == MTLPixelFormatInvalid) info.blockBytes = coded->texelBytes;

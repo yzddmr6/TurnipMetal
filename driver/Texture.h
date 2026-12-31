@@ -64,6 +64,8 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a 
 - (std::vector<adreno::Tile>)tilesOf:(const MTLRegion &)region level:(NSUInteger)level slice:(NSUInteger)slice;    // see SparseTiles::within
 // Before a pass uses the texture: false when there is no memory for it.
 - (bool)findMemory;
+// Only the internal multisample resolve needs shader views of a bound memoryless attachment.
+- (bool)describeShaderViews __attribute__((objc_direct));
 - (bool)isMemoryless;                                  // with memory that goes to the next such texture, see takeMemoryless:
 - (VkImageView)attachmentViewOfLevel:(NSUInteger)level slice:(NSUInteger)slice layers:(NSUInteger)layers;
 - (VkImageSubresourceLayers)layersOfLevel:(NSUInteger)level slice:(NSUInteger)slice count:(NSUInteger)count;

@@ -125,3 +125,8 @@ run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/build_trees.py"
 name = "available"
 paths = ["tests/available.py", "tools/"]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/available.py"
+
+[[test]]
+name = "memoryless-views"
+paths = ["driver/Texture.mm", "driver/Texture.h", "driver/RenderPass.mm", "driver/Texture+Bytes.mm", "driver/Transfers.mm", "tests/memoryless_views.py"]
+run = 'python3 tests/memoryless_views.py .'

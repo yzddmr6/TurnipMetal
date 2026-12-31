@@ -267,9 +267,9 @@ void RenderPass::resolvePicked(Recording &recording) const {
                                                                                  textureType:MTLTextureType2DMultisampleArray
                                                                                       levels:NSMakeRange(0, 1)
                                                                                       slices:NSMakeRange(one.slice, _layers)];
-        if (!samples) recording.failWithoutMemoryFor(@"a depth resolve");
+        if (!samples || (samples.storageMode == MTLStorageModeMemoryless && ![samples describeShaderViews])) return uint32_t(0);
         recording.upkeep.retain(samples);
-        return samples ? samples->_slot : 0;
+        return samples->_slot;
     };
     adreno::DepthSamples samples = {
         .depthBytesPerRow = uint32_t(_width * depthBytes),
@@ -280,11 +280,13 @@ void RenderPass::resolvePicked(Recording &recording) const {
         .greatest = _depth.resolveMode == VK_RESOLVE_MODE_MAX_BIT,
         .depthTexture = samplesOf(_depth, _depth.texture->_shape.pixelFormat),
     };
+    if (!samples.depthTexture) return recording.failWithoutMemoryFor(@"a depth resolve");
     if (picks(_depth)) samples.depth = rows->_address;
     if (picks(_stencil)) {
         const bool alone = _stencil.texture->_shape.pixelFormat == MTLPixelFormatStencil8;
         samples.stencil = rows->_address + pixels * depthBytes;
         samples.stencilTexture = samplesOf(_stencil, alone ? MTLPixelFormatStencil8 : MTLPixelFormatX32_Stencil8);
+        if (!samples.stencilTexture) return recording.failWithoutMemoryFor(@"a stencil resolve");
     }
     Hazards &hazards = recording.hazards;
     hazards.beginScope();

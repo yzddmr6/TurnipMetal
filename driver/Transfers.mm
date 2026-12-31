@@ -11,7 +11,9 @@ VkOffset3D offset(MTLOrigin origin) { return {int32_t(origin.x), int32_t(origin.
 VkExtent3D extent(MTLSize size) { return {uint32_t(size.width), uint32_t(size.height), uint32_t(size.depth)}; }
 
 // Whether texels can be moved in and out as they are.
-bool isPlain(AdrenoTexture *texture) { return texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
+bool isPlain(AdrenoTexture *texture) {
+    return texture->_image && texture.storageMode != MTLStorageModeMemoryless && texture->_format == format::info(texture->_shape.pixelFormat).format;
+}
 
 // Whether a copy of texels from one to the other is one of their bytes. The compositor's frames have others than their pixel format says, and
 // are converted, but between two of them.
