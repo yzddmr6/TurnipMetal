@@ -16,9 +16,9 @@ Apple's [table of Metal features](https://developer.apple.com/metal/Metal-Featur
 
 ## The families reported
 
-Programs and the system's frameworks choose their code by the GPU family. The driver reports Apple 1–6, Mac 1–2, Common 1–3 and Metal 4 now.
+Programs and the system's frameworks choose their code by the GPU family. The driver reports Apple 1–7, Mac 1–2, Common 1–3 and Metal 4 now.
 
-- **Apple 7**: the gaps up to Apple 7 below have to be filled first. MetalFX's temporal upscaling and frame interpolation wait for it. The design is discussed in [#67](https://github.com/yzddmr6/TurnipMetal/issues/67).
+- **Apple 7**: shaders that use what its table below calls missing do not compile. MetalFX's temporal upscaling and frame interpolation ask for this family. The design is discussed in [#67](https://github.com/yzddmr6/TurnipMetal/issues/67).
 - **Metal 3 and Mac Catalyst**: see [#54](https://github.com/yzddmr6/TurnipMetal/pull/54) and [#55](https://github.com/yzddmr6/TurnipMetal/pull/55).
 
 ## By family
@@ -30,16 +30,16 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Family | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apple 2 | 19 | 7 | 1 | 1 | 0 | 2 |
-| Apple 3 | 13 | 1 | 4 | 0 | 0 | 1 |
+| Apple 3 | 14 | 1 | 4 | 0 | 0 | 0 |
 | Apple 4 | 7 | 3 | 2 | 0 | 0 | 0 |
-| Apple 5 | 5 | 1 | 2 | 0 | 0 | 1 |
+| Apple 5 | 6 | 1 | 2 | 0 | 0 | 0 |
 | Apple 6 | 8 | 4 | 6 | 2 | 0 | 0 |
-| Apple 7 | 18 | 4 | 3 | 2 | 0 | 1 |
+| Apple 7 | 19 | 4 | 3 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 0 | 4 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **80** | **25** | **21** | **13** | **2** | **6** |
+| **All** | **83** | **25** | **21** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -97,7 +97,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Tessellation | ✅ | | | `tessellation.patches-without-holes`, `tessellation.triangles-and-culling`, `tessellation.factors-from-a-kernel`, `tessellation.where-the-vertices-are`, `tessellation.the-number-of-control-points` |
 | Read/write buffers in functions | ✅ | | | `fragment.discard-and-writes`, `fragment.vertex-only`, `compute.atomics` |
 | Indirect draw and dispatch arguments | ✅ | | | `draw.indirect`, `compute.indirect` |
-| MetalFX spatial upscaling | ⚙️ | The framework's own shaders. | | |
+| MetalFX spatial upscaling | ✅ | | | `metalfx.spatial-scaler` |
 | Binary archives | ✅ | | | `function.binary-archives`, `archives.render`, `archives.metal4`, `archives.script` |
 
 ### Apple 4
@@ -129,7 +129,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Multiple viewports | ✅ | | | `raster.viewport-array` |
 | Stencil resolve | ✅ | | | `msaa.depth-and-stencil-resolve`, `depth-stencil.resolves-apart` |
 | Nonsquare tile dispatch | ✅ | | | `tile.reduction` |
-| MetalFX frame interpolation | ⚙️ | The framework's own shaders. It asks for Apple7 and for a fragment function as the tile function. | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX frame interpolation | ✅ | | | `metalfx.frame-interpolator` |
 
 ### Apple 6
 
@@ -176,7 +176,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Primitive ID | ✅ | | | `fragment.primitive-id-and-barycentrics` |
 | Barycentric coordinates | ✅ | | | `fragment.primitive-id-and-barycentrics` |
 | Mesh shading | ✅ | | | `meshes.threads-share-a-mesh`, `meshes.primitives-with-data-of-their-own`, `meshes.objects-launch-them-in-order`, `meshes.a-thousand-of-every-size`, `meshes.among-other-draws`, `metal4.meshes`, `meshes.between-other-passes`, `meshes.more-than-there-is-memory-for`, `meshes.object-threads-of-a-grid`, `meshes.points-lines-and-clip-distances`, `meshes.waiting-for-each-other`, `meshes.what-pipelines-answer` |
-| MetalFX temporal upscaling | ⚙️ | The framework's own shaders. It asks for Apple7. | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX temporal upscaling | ✅ | | | `metalfx.temporal-scaler` |
 | Fragment visibility count accumulation | ✅ | | | `fragment.visibility-results-add-up`, `metal4.visibility-results-add-up` |
 | Argument tables | ✅ | | | `metal4.tables-as-they-are-at-each-draw`, `metal4.pictures-in-a-table`, `metal4.vertices-by-address` |
 | Decoupled command queues and command buffers | ✅ | | | `metal4.order`, `metal4.events`, `metal4.feedback`, `metal4.pass-in-parts`, `metal4.frames-in-flight` |

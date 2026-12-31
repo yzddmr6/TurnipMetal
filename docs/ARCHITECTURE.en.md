@@ -280,7 +280,7 @@ Whether something is supported can be asked of the device. What it lacks fails w
 - GPU counters other than timestamps where a pass begins and ends, and the counters of accesses to sparse textures;
 - an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's.
 
-The GPU families reported are Apple 1–6, Mac 1–2, Common 1–3 and Metal 4. Tile shaders belong to Apple 4, and what is missing there, the fragment functions and two explicit layouts, takes nothing from the rest: a function that uses one gets no pipeline but an error that names the reason, and never draws something wrong. The shaders that the system was found to choose by Apple 4–6 all compile and use neither.
+The GPU families reported are Apple 1–7, Mac 1–2, Common 1–3 and Metal 4. Tile shaders belong to Apple 4, and what is missing there, an explicit layout returned together with depth or stencil, takes nothing from the rest: a function that uses it gets no pipeline but an error that names the reason, and never draws something wrong. The shaders that the system was found to choose by Apple 4–6 all compile and do not use it. Of Apple 7, block reads of 2 × 1 and 1 × 2 texels and the generic address space are missing, and shaders with them do not compile.
 
 ## Sources and thanks
 

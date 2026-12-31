@@ -16,9 +16,9 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 ## 报告的家族
 
-应用和系统框架按 GPU 家族决定走哪条代码。驱动现在报告 Apple 1–6、Mac 1–2、Common 1–3 和 Metal 4。
+应用和系统框架按 GPU 家族决定走哪条代码。驱动现在报告 Apple 1–7、Mac 1–2、Common 1–3 和 Metal 4。
 
-- **Apple 7**：先补齐下表里 Apple 7 及以前的缺口；MetalFX 的时域放大和插帧在等它。总的设计讨论在 [#67](https://github.com/yzddmr6/TurnipMetal/issues/67)。
+- **Apple 7**：用到下表里仍缺的功能的着色器不能编译。MetalFX 的时域放大和插帧要求这一代。总的设计讨论在 [#67](https://github.com/yzddmr6/TurnipMetal/issues/67)。
 - **Metal 3、Mac Catalyst**：见 [#54](https://github.com/yzddmr6/TurnipMetal/pull/54) 和 [#55](https://github.com/yzddmr6/TurnipMetal/pull/55)。
 
 ## 按家族统计
@@ -30,16 +30,16 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | 家族 | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apple 2 | 19 | 7 | 1 | 1 | 0 | 2 |
-| Apple 3 | 13 | 1 | 4 | 0 | 0 | 1 |
+| Apple 3 | 14 | 1 | 4 | 0 | 0 | 0 |
 | Apple 4 | 7 | 3 | 2 | 0 | 0 | 0 |
-| Apple 5 | 5 | 1 | 2 | 0 | 0 | 1 |
+| Apple 5 | 6 | 1 | 2 | 0 | 0 | 0 |
 | Apple 6 | 8 | 4 | 6 | 2 | 0 | 0 |
-| Apple 7 | 18 | 4 | 3 | 2 | 0 | 1 |
+| Apple 7 | 19 | 4 | 3 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 0 | 4 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **80** | **25** | **21** | **13** | **2** | **6** |
+| **合计** | **83** | **25** | **21** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -97,7 +97,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Tessellation | ✅ | | | `tessellation.patches-without-holes`、`tessellation.triangles-and-culling`、`tessellation.factors-from-a-kernel`、`tessellation.where-the-vertices-are`、`tessellation.the-number-of-control-points` |
 | Read/write buffers in functions | ✅ | | | `fragment.discard-and-writes`、`fragment.vertex-only`、`compute.atomics` |
 | Indirect draw and dispatch arguments | ✅ | | | `draw.indirect`、`compute.indirect` |
-| MetalFX spatial upscaling | ⚙️ | 系统框架自带着色器。 | | |
+| MetalFX spatial upscaling | ✅ | | | `metalfx.spatial-scaler` |
 | Binary archives | ✅ | | | `function.binary-archives`、`archives.render`、`archives.metal4`、`archives.script` |
 
 ### Apple 4
@@ -129,7 +129,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Multiple viewports | ✅ | | | `raster.viewport-array` |
 | Stencil resolve | ✅ | | | `msaa.depth-and-stencil-resolve`、`depth-stencil.resolves-apart` |
 | Nonsquare tile dispatch | ✅ | | | `tile.reduction` |
-| MetalFX frame interpolation | ⚙️ | 系统框架自带着色器，要求 Apple 7 和片元函数形式的瓦片函数。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX frame interpolation | ✅ | | | `metalfx.frame-interpolator` |
 
 ### Apple 6
 
@@ -176,7 +176,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Primitive ID | ✅ | | | `fragment.primitive-id-and-barycentrics` |
 | Barycentric coordinates | ✅ | | | `fragment.primitive-id-and-barycentrics` |
 | Mesh shading | ✅ | | | `meshes.threads-share-a-mesh`、`meshes.primitives-with-data-of-their-own`、`meshes.objects-launch-them-in-order`、`meshes.a-thousand-of-every-size`、`meshes.among-other-draws`、`metal4.meshes`、`meshes.between-other-passes`、`meshes.more-than-there-is-memory-for`、`meshes.object-threads-of-a-grid`、`meshes.points-lines-and-clip-distances`、`meshes.waiting-for-each-other`、`meshes.what-pipelines-answer` |
-| MetalFX temporal upscaling | ⚙️ | 系统框架自带着色器，要求 Apple 7。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX temporal upscaling | ✅ | | | `metalfx.temporal-scaler` |
 | Fragment visibility count accumulation | ✅ | | | `fragment.visibility-results-add-up`、`metal4.visibility-results-add-up` |
 | Argument tables | ✅ | | | `metal4.tables-as-they-are-at-each-draw`、`metal4.pictures-in-a-table`、`metal4.vertices-by-address` |
 | Decoupled command queues and command buffers | ✅ | | | `metal4.order`、`metal4.events`、`metal4.feedback`、`metal4.pass-in-parts`、`metal4.frames-in-flight` |

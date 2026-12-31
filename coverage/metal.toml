@@ -60,7 +60,7 @@ apple3 = [
   { name = "Indirect command buffers (rendering)", status = "partial", cases = ["indirect-commands.draws-from-the-cpu", "indirect-commands.draws-from-the-gpu", "indirect-commands.draws-from-the-pass", "indirect-commands.pipelines-from-the-gpu", "indirect-commands.copies-by-a-kernel", "indirect-commands.pipelines-in-a-range-from-the-gpu"], en = "A shader cannot choose the pipeline together with bound textures, ordered fragments, amplification or patches.", zh = "着色器选定管线时，不能同时使用直接绑定的贴图、光栅顺序、顶点放大或曲面细分。" },
   { name = "Indirect command buffers (compute)", status = "partial", cases = ["indirect-commands.dispatches", "indirect-commands.dispatches-from-the-gpu", "indirect-commands.dispatch-copies-by-a-kernel", "indirect-commands.dispatches-over-regions"], en = "Kernels of commands cannot use an imageblock with an explicit layout or an array of buffers bound directly.", zh = "命令里的计算函数不能用显式布局的 imageblock，也不能用直接绑定的缓冲数组。" },
   { name = "64-bit integer math", status = "partial", cases = ["arithmetic.integers"], en = "mad_sat of 64-bit integers is refused. Add, multiply and shift are checked, division is not.", zh = "64 位的 mad_sat 不支持。核对过加、乘和移位，没有核对除法。" },
-  { name = "MetalFX spatial upscaling", status = "system", en = "The framework's own shaders.", zh = "系统框架自带着色器。" },
+  { name = "MetalFX spatial upscaling", status = "tested", cases = ["metalfx.spatial-scaler"] },
   { name = "Binary archives", status = "tested", cases = ["function.binary-archives", "archives.render", "archives.metal4", "archives.script"] },
 ]
 
@@ -87,7 +87,7 @@ apple5 = [
   { name = "Stencil feedback", status = "untested", en = "No case returns [[stencil]] from a fragment function.", zh = "没有用例从片元函数返回 [[stencil]]。" },
   { name = "Stencil resolve", status = "tested", cases = ["msaa.depth-and-stencil-resolve", "depth-stencil.resolves-apart"] },
   { name = "Nonsquare tile dispatch", status = "tested", cases = ["tile.reduction"] },
-  { name = "MetalFX frame interpolation", status = "system", en = "The framework's own shaders. It asks for Apple7 and for a fragment function as the tile function.", zh = "系统框架自带着色器，要求 Apple 7 和片元函数形式的瓦片函数。", open = 67 },
+  { name = "MetalFX frame interpolation", status = "tested", cases = ["metalfx.frame-interpolator"] },
   { name = "MTLAttributeFormat.floatRGB9E5 and .floatRG11B10", status = "partial", cases = ["vertex.formats", "vertex.shared-exponent"], en = "floatRGB9E5 is refused as a vertex attribute.", zh = "顶点属性不支持 floatRGB9E5。" },
 ]
 
@@ -123,7 +123,7 @@ apple7 = [
   { name = "Primitive ID", status = "tested", cases = ["fragment.primitive-id-and-barycentrics"] },
   { name = "Barycentric coordinates", status = "tested", cases = ["fragment.primitive-id-and-barycentrics"] },
   { name = "Mesh shading", status = "tested", cases = ["meshes.threads-share-a-mesh", "meshes.primitives-with-data-of-their-own", "meshes.objects-launch-them-in-order", "meshes.a-thousand-of-every-size", "meshes.among-other-draws", "metal4.meshes", "meshes.between-other-passes", "meshes.more-than-there-is-memory-for", "meshes.object-threads-of-a-grid", "meshes.points-lines-and-clip-distances", "meshes.waiting-for-each-other", "meshes.what-pipelines-answer"] },
-  { name = "MetalFX temporal upscaling", status = "system", en = "The framework's own shaders. It asks for Apple7.", zh = "系统框架自带着色器，要求 Apple 7。", open = 67 },
+  { name = "MetalFX temporal upscaling", status = "tested", cases = ["metalfx.temporal-scaler"] },
   { name = "Floating-point atomics", status = "untested", en = "Checked by the compiler's tests, not on the device.", zh = "只有编译器测试，没有真机用例。" },
   { name = "Fragment visibility count accumulation", status = "tested", cases = ["fragment.visibility-results-add-up", "metal4.visibility-results-add-up"] },
   { name = "Argument tables", status = "tested", cases = ["metal4.tables-as-they-are-at-each-draw", "metal4.pictures-in-a-table", "metal4.vertices-by-address"] },

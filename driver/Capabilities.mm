@@ -9,11 +9,12 @@
 
 namespace {
 
-// Core Image needs Apple2, QuartzCore batches draws with Apple3 and gives a layer its residency set with Apple6, and ANGLE and WebGPU need
-// Mac2, which contains Mac1 and the common ones.
+// Core Image needs Apple2, QuartzCore batches draws with Apple3 and gives a layer its residency set with Apple6, MetalFX scales over time and
+// interpolates frames with Apple7, and ANGLE and WebGPU need Mac2, which contains Mac1 and the common ones.
 constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3, MTLGPUFamilyApple4, MTLGPUFamilyApple5, MTLGPUFamilyApple6,
-    MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2, MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal4,
+    MTLGPUFamilyApple7, MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2, MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
+    MTLGPUFamilyMetal4,
 };
 
 // The first number after the Macs' that Metal knows. Those three are for GPUs that get no new features: their shaders reach the compiler

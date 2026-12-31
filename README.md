@@ -58,7 +58,7 @@
 | Metal 4 | ✅ | 命令队列、参数表、编译器、归档、屏障、时间戳、纹理视图池、张量与机器学习编码器 |
 | OpenGL、OpenCL | ✅ | 经系统自带的渲染器 |
 
-GPU 家族报告为 Apple 1–6、Mac 1–2、Common 1–3 与 Metal 4。Apple 功能表里每一项的状态、缺口和正在做的人见[功能覆盖](docs/COVERAGE.md)，边界见[架构](docs/ARCHITECTURE.md#目前不支持)。
+GPU 家族报告为 Apple 1–7、Mac 1–2、Common 1–3 与 Metal 4。Apple 功能表里每一项的状态、缺口和正在做的人见[功能覆盖](docs/COVERAGE.md)，边界见[架构](docs/ARCHITECTURE.md#目前不支持)。
 
 ## 性能
 
