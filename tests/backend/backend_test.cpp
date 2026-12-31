@@ -491,14 +491,15 @@ static void draw(VkCommandBuffer buffer, VkPipeline pipeline, VkExtent2D size, u
 
 constexpr uint32_t graphicsHeap = REG_A7XX_SP_GFX_BINDLESS_BASE(0), computeHeap = REG_A7XX_SP_CS_BINDLESS_BASE(0);
 
-// A shader that writes a texture not made for that writes through the slot behind the texture's own.
+// A shader that writes a texture not made for that writes through the slots behind the texture's own, one for each level.
 static void writesToATextureNotMadeForThemAreLost(Queue *queue) {
     const Picture target = picture(64, 64);
-    const VkImageView view[] = {target.view};
-    const uint32_t before = reserveTexture(device, 1);
-    writeTexture(device, before, target.view, view);
-    releaseSlot(device, before);                       // so that the next one finds a used slot
-    const uint32_t readOnly = reserveTexture(device, 0), next = reserveTexture(device, 0);
+    const VkImageView views[] = {target.view, target.view, target.view};
+    const uint32_t before = reserveTexture(device, 3);
+    writeTexture(device, before, target.view, views);
+    releaseSlot(device, before);                       // so that the next one finds used slots
+    const uint32_t readOnly = reserveTexture(device, 3), next = reserveTexture(device, 3);
+    CHECK(readOnly == before);
     writeTexture(device, readOnly, target.view, {});
     writeTexture(device, next, target.view, {});
     VkPipeline kernel = compute("kernel");
@@ -508,7 +509,8 @@ static void writesToATextureNotMadeForThemAreLost(Queue *queue) {
     CHECK(run(queue, buffer));
     const uint64_t base = heapBase(fake::jobs.back(), computeHeap);
     CHECK(*descriptor(base, readOnly) && *descriptor(base, next));
-    CHECK(shader::writableSlot(readOnly) != next && !*descriptor(base, shader::writableSlot(readOnly)));
+    for (uint32_t level = 0; level < 3; level++)
+        CHECK(shader::writableSlot(readOnly, level) != next && !*descriptor(base, shader::writableSlot(readOnly, level)));
     recycle(device, buffer);
     releaseSlot(device, readOnly);
     releaseSlot(device, next);

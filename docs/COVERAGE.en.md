@@ -111,7 +111,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Read/write cube map textures in functions | 🔵 | Reading and writing cubes are checked apart, access::read_write is not. | | |
 | Relaxed math | 🔵 | No case sets MTLMathModeRelaxed. | | |
 | Cube map texture arrays | ✅ | | | `texture.dimensions-read`, `texture.dimensions-write` |
-| Read/write textures in functions | ✅ | | | `texture.read-write-access`, `blend.raster-order` |
+| Read/write textures in functions | ✅ | | | `texture.read-write-access`, `blend.raster-order`, `texture.write-without-the-usage` |
 | Imageblock sample coverage control | ✅ | | | `tile.samples-and-layers`, `tile.packed-formats` |
 | Post-depth coverage | ✅ | | | `msaa.coverage-behind-the-tests` |
 | Raster order groups | ✅ | | | `blend.raster-order` |

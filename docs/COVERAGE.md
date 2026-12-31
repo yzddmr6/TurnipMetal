@@ -111,7 +111,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Read/write cube map textures in functions | 🔵 | 读和写分别测过，没有测 access::read_write。 | | |
 | Relaxed math | 🔵 | 没有用例设置 MTLMathModeRelaxed。 | | |
 | Cube map texture arrays | ✅ | | | `texture.dimensions-read`、`texture.dimensions-write` |
-| Read/write textures in functions | ✅ | | | `texture.read-write-access`、`blend.raster-order` |
+| Read/write textures in functions | ✅ | | | `texture.read-write-access`、`blend.raster-order`、`texture.write-without-the-usage` |
 | Imageblock sample coverage control | ✅ | | | `tile.samples-and-layers`、`tile.packed-formats` |
 | Post-depth coverage | ✅ | | | `msaa.coverage-behind-the-tests` |
 | Raster order groups | ✅ | | | `blend.raster-order` |

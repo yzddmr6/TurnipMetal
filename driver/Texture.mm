@@ -585,14 +585,14 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     }
     const bool made = std::ranges::none_of(views, [](VkImageView view) { return view == VK_NULL_HANDLE; });
     if (!made) logRefusal([NSString stringWithFormat:@"a texture of type %lu and pixel format %lu in a shader", _shape.type, _shape.pixelFormat]);
-    const bool described = made && [self reserveSlotForLevels:views.size() - 1];
+    const bool described = made && [self reserveSlotForLevels:_shape.levels];
     if (described) adreno::writeTexture(_device->_gpu, _slot, views[0], std::span(views).subspan(1));
     for (VkImageView view : views) vkDestroyImageView(_device->_gpu->handle, view, nullptr);
     return described;
 }
 
-- (bool)reserveSlotForLevels:(NSUInteger)writable {
-    _slot = adreno::reserveTexture(_device->_gpu, uint32_t(writable));
+- (bool)reserveSlotForLevels:(NSUInteger)levels {
+    _slot = adreno::reserveTexture(_device->_gpu, uint32_t(levels));
     if (!_slot) logRefusal(@"out of memory for descriptors");
     return _slot;
 }

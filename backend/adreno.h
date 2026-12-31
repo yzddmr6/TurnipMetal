@@ -66,15 +66,15 @@ bool givePages(Device *, const Allocation &);          // to Memoryless, for wha
 // ---- the heap of shader_abi.h
 
 // No slot is ever zero: it reads as an unbound texture, and is the answer when there is no memory. A texture is written at up to
-// maxLevels levels, each through a slot of its own (shader::writableSlot). One that may not be written has a slot that writes are lost
-// in, since a shader may try. The heap keeps no view.
+// maxLevels levels, each through a slot of its own (shader::writableSlot). One that may not be written has them too, for the writes to be
+// lost in, since a shader may try. The heap keeps no view.
 constexpr uint32_t maxLevels = 15;
-uint32_t reserveTexture(Device *, uint32_t writableLevels);
+uint32_t reserveTexture(Device *, uint32_t levels);
 // As many textures of maxLevels as COUNT, whose slots lie COUNT apart: the first of them at the slot returned, the second right behind it.
 constexpr uint32_t mostPooled = 1 << 22;
 uint32_t reservePool(Device *, uint32_t count);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
-void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
+void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);      // one for each level, or none
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
 struct TextureSlots { uint32_t first, apart; };        // of one texture, see shader::writableSlot
 void copyTexture(Device *, TextureSlots from, TextureSlots to, uint32_t writableLevels);

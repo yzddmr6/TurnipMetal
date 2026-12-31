@@ -667,6 +667,29 @@ kernel void f(texture2d<float> image [[texture(0)]], texture2d_array<float> view
     for (int i = 0; i < 2; i++) expect(near(read[i], {0.2f, 0.4f, 0.6f, 1}, 0.003f), @"%s: %@", i ? "its view" : "itself", text(read[i]));
 }
 
+CASE("texture.write-without-the-usage") {
+    // Metal does not say what becomes of the texture, but at no level may such a write change another one.
+    constexpr NSUInteger count = 64, side = 16;
+    MTLTextureDescriptor *levels = textureDescriptor(MTLPixelFormatR32Uint, side, side, MTLTextureUsageShaderRead);
+    levels.mipmapLevelCount = 3;
+    MTLTextureDescriptor *beside = textureDescriptor(MTLPixelFormatR32Uint, side, side, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    std::vector<id<MTLTexture>> written, others;
+    for (uint32_t i = 0; i < count; i++) {                 // by turns, so that each has one of the others behind it
+        written.push_back(texture(levels));
+        others.push_back(texture(beside));
+        fill(others[i], std::vector<uint32_t>(side * side, i + 1).data(), 4);
+    }
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(texture2d<uint, access::write> image [[texture(0)]], uint2 at [[thread_position_in_grid]]) {
+    for (uint level = 0; level < 3; level++) image.write(uint4(1000), at, level);
+}
+)metal");
+    for (id<MTLTexture> image : written)
+        dispatch(state, MTLSizeMake(side / 4, side / 4, 1), ^(id<MTLComputeCommandEncoder> encoder) { [encoder setTexture:image atIndex:0]; });
+    for (uint32_t i = 0; i < count; i++)
+        for (uint32_t texel : read<uint32_t>(others[i])) require(texel == i + 1, @"texture %u of %lu holds %u, not %u", i, count, texel, i + 1);
+}
+
 CASE("texture.usage-left-open") {
     // It is everything, and the texture says so: Core Image draws into nothing that does not say that shaders write it.
     MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatBGRA8Unorm, 16, 16);
