@@ -321,7 +321,7 @@ bool RenderPass::describeTiles(Recording &recording, std::span<PassPart *const> 
     const uint64_t count = uint64_t(tiles.count[0]) * tiles.count[1] * _layers, pixels = count * _tile.width * _tile.height;
     const uint64_t imageblocks = (pixels * tiles.pixelBytes + 15) & ~15ull, written = colorBytes ? pixels * shader::colorsWrittenBytes(_samples) : 0;
     if (const uint64_t bytes = imageblocks + count * tiles.tileBytes + written + pixels * colorBytes) {
-        AdrenoMemory *memory = [recording.device takeMemoryless:{bytes, 64}];
+        AdrenoMemory *memory = [recording.device takeMemoryless:{bytes, 64} preferPages:true];
         if (!memory || !adreno::givePages(recording.device->_gpu, memory->_allocation)) return false;
         recording.hazards.access(memory, 0, bit(UnitFragment) | bit(UnitCompute) | bit(UnitTransfer));
         recording.upkeep.retain(memory);

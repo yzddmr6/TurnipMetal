@@ -1503,6 +1503,84 @@ static void memorylessStencilTakesNoMemory(Queue *queue) {
     vkDestroyPipeline(device->handle, draws, nullptr);
 }
 
+struct AllocProbe {
+    VkAllocationCallbacks *alloc;
+    VkAllocationCallbacks saved;
+    bool refuse;
+    int calls = 0, allocs = 0, frees = 0;
+    void *lastAllocated = nullptr, *lastFreed = nullptr;
+
+    static void *VKAPI_PTR allocate(void *user, size_t size, size_t align, VkSystemAllocationScope scope) {
+        auto *self = static_cast<AllocProbe *>(user);
+        ++self->calls;
+        if (self->refuse) return nullptr;
+        void *p = self->saved.pfnAllocation(self->saved.pUserData, size, align, scope);
+        if (p) {
+            ++self->allocs;
+            self->lastAllocated = p;
+        }
+        return p;
+    }
+    static void VKAPI_PTR release(void *user, void *p) {
+        auto *self = static_cast<AllocProbe *>(user);
+        if (p) {
+            ++self->frees;
+            self->lastFreed = p;
+        }
+        self->saved.pfnFree(self->saved.pUserData, p);
+    }
+    explicit AllocProbe(VkAllocationCallbacks *target, bool shouldRefuse) : alloc(target), saved(*target), refuse(shouldRefuse) {
+        CHECK(!saved.pfnInternalAllocation && !saved.pfnInternalFree);
+        alloc->pUserData = this;
+        alloc->pfnAllocation = allocate;
+        alloc->pfnReallocation = nullptr;
+        alloc->pfnFree = release;
+    }
+    ~AllocProbe() { *alloc = saved; }
+};
+
+static void lazyStateAndBackingOrder() {
+    constexpr VkDeviceSize bytes = 1 << 20;
+    CHECK(lazyState(Allocation{}) == LazyState::Unbacked);
+
+    const Allocation priv = allocation(bytes, Storage::Private);
+    const Allocation shared = allocation(bytes, Storage::Shared);
+    const Allocation ml = allocation(bytes, Storage::Memoryless);
+    CHECK(lazyState(priv) == LazyState::Backed && lazyState(shared) == LazyState::Backed && lazyState(ml) == LazyState::Unbacked);
+    const fake::Bo *mlBo = fake::find(ml.address);
+    CHECK(mlBo && mlBo->state == GpuBoEmpty);
+    CHECK(givePages(device, ml) && lazyState(ml) == LazyState::Backed && mlBo->state == GpuBoKeep);
+
+    // Kernel backing failure must leave the BO unbacked, report Failed, and free the exact speculative host tu_bo.
+    const Allocation failed = allocation(bytes, Storage::Memoryless);
+    const fake::Bo *failedBo = fake::find(failed.address);
+    {
+        struct RestoreBudget {
+            uint64_t saved = fake::budget;
+            ~RestoreBudget() { fake::budget = saved; }
+        } budgetGuard;
+        const unsigned boStateCalls = fake::calls[GpuMethodBoState];
+        AllocProbe probe(&state(device).tu->vk.alloc, false);
+        fake::budget = fake::liveBytes();
+        CHECK(!givePages(device, failed) && lazyState(failed) == LazyState::Failed && failedBo && failedBo->state == GpuBoEmpty);
+        CHECK(fake::calls[GpuMethodBoState] == boStateCalls + 1);
+        CHECK(probe.allocs == 1 && probe.frees == 1 && probe.lastAllocated && probe.lastAllocated == probe.lastFreed);
+    }
+
+    // Host OOM in back() must fail before GpuMethodBoState(GpuBoKeep) is issued.
+    const Allocation oom = allocation(bytes, Storage::Memoryless);
+    const fake::Bo *oomBo = fake::find(oom.address);
+    {
+        const unsigned boStateCalls = fake::calls[GpuMethodBoState];
+        AllocProbe probe(&state(device).tu->vk.alloc, true);
+        CHECK(!givePages(device, oom) && lazyState(oom) == LazyState::Failed && oomBo && oomBo->state == GpuBoEmpty);
+        CHECK(probe.calls == 1 && probe.allocs == 0 && fake::calls[GpuMethodBoState] == boStateCalls);
+    }
+
+    for (const Allocation &a : {priv, shared, ml, failed, oom})
+        free(device, a);
+}
+
 // ---- memory by page
 
 static const fake::Bo *kernels(const Allocation &a) { return fake::byHandle(tu_darwin_handle(tu_device_memory_from_handle(a.memory)->bo)); }
@@ -2359,6 +2437,7 @@ int main(int, char **arguments) {
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);
+    lazyStateAndBackingOrder();
     aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue);
     aTileFunctionRunsForEveryTile(queue);
     theDispatchSetsTheThreadgroup(queue);

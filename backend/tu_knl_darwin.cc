@@ -43,12 +43,14 @@ kern_return_t tu_darwin_create(struct tu_device *dev, const GpuBoCreate &request
 
 // Memoryless memory is an address until a pass renders to it outside tile memory; then the same object gets pages.
 static VkResult back(struct tu_device *dev, const struct tu_bo *address, struct tu_bo **out) {
-    GpuBoState state = {.handle = tu_darwin_handle(address), .state = GpuBoKeep};
-    if (kernel::call(GpuMethodBoState, state, &state))
-        return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     auto *bo = static_cast<struct tu_bo *>(vk_alloc(&dev->vk.alloc, sizeof(struct tu_bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
     if (!bo)
         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    GpuBoState state = {.handle = tu_darwin_handle(address), .state = GpuBoKeep};
+    if (kernel::call(GpuMethodBoState, state, &state)) {
+        vk_free(&dev->vk.alloc, bo);
+        return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
     *bo = *address;
     bo->lazy = true;
     *out = bo;

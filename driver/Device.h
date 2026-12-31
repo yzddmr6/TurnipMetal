@@ -29,7 +29,7 @@ class Submissions;
 // Memory for a memoryless texture. What is in it ends with the pass, so once its texture is gone another can have it at once, with the GPU
 // yet to run either's: it is one resource to hazard tracking. Core Animation makes such a texture for every surface of every frame.
 @property (nonatomic, readonly) AdrenoMemory *noMemory;
-- (nullable AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size;
+- (nullable AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size preferPages:(bool)preferPages;
 - (void)giveMemoryless:(AdrenoMemory *)memory;
 // Lets go of idle memory a while from now: of memoryless textures, and what adreno::keep has.
 - (void)trimLater;

@@ -220,6 +220,21 @@ bool givePages(Device *d, const Allocation &allocation) {
     return tu_allocate_lazy_memory(state(d).tu, tu_device_memory_from_handle(allocation.memory)) == VK_SUCCESS;
 }
 
+LazyState lazyState(const Allocation &allocation) {
+    if (allocation.block)
+        return LazyState::Backed;
+    if (!allocation.memory)
+        return LazyState::Unbacked;
+    tu_device_memory *memory = tu_device_memory_from_handle(allocation.memory);
+    if (!memory->lazy)
+        return memory->bo ? LazyState::Backed : LazyState::Unbacked;
+    mtx_lock(&memory->lazy_mutex);
+    const LazyState result = memory->bo ? LazyState::Backed
+                                        : memory->lazy_initialized ? LazyState::Failed : LazyState::Unbacked;
+    mtx_unlock(&memory->lazy_mutex);
+    return result;
+}
+
 Purgeable setPurgeable(Device *, const Allocation &allocation, Purgeable wanted) {
     static_assert(int(Purgeable::Keep) == GpuBoKeep && int(Purgeable::Volatile) == GpuBoVolatile && int(Purgeable::Empty) == GpuBoEmpty);
     if (allocation.block)

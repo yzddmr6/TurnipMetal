@@ -308,7 +308,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     os_unfair_lock_lock(&_lock);
     bool found = _memory != _device.noMemory;
     if (!found)
-        if (AdrenoMemory *memory = [_device takeMemoryless:_imageSize]) {
+        if (AdrenoMemory *memory = [_device takeMemoryless:_imageSize preferPages:bool(_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)]) {
             _memory = memory;
             found = [self bindAtOffset:0];
         }

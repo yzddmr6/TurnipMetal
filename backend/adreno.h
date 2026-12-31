@@ -62,6 +62,9 @@ enum class Purgeable : uint8_t { Keep, Volatile, Empty };
 // Not for imports.
 Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 bool givePages(Device *, const Allocation &);          // to Memoryless, for what is no attachment; false without memory for them
+enum class LazyState : uint8_t { Unbacked, Backed, Failed };
+// For a Memoryless allocation: whether Mesa has backed it, has not yet, or failed to. Not a sparse/purgeability residency query.
+LazyState lazyState(const Allocation &);
 
 // ---- the heap of shader_abi.h
 
