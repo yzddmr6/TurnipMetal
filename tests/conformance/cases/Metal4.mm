@@ -1022,6 +1022,7 @@ CASE("metal4.drawables") {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = NO;
     layer.drawableSize = CGSizeMake(64, 64);
+    require(layer.residencySet, @"the layer has no residency set");
     [metal4().queue addResidencySet:layer.residencySet];
     id<MTLRenderPipelineState> state = made(render4(library(tiles), MTLPixelFormatBGRA8Unorm));
     std::vector<Color> colors = tileColors();

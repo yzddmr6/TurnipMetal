@@ -16,10 +16,9 @@ Apple's [table of Metal features](https://developer.apple.com/metal/Metal-Featur
 
 ## The families reported
 
-Programs and the system's frameworks choose their code by the GPU family. The driver reports Apple 1–3, Mac 1–2, Common 1–3 and Metal 4 now.
+Programs and the system's frameworks choose their code by the GPU family. The driver reports Apple 1–6, Mac 1–2, Common 1–3 and Metal 4 now.
 
-- **Apple 4–6**: most features of these families in the tables below are in `dev`. The commit that reports them is the draft pull request [#71](https://github.com/yzddmr6/TurnipMetal/pull/71). It cannot be merged yet: with these families reported, WindowServer corrupts its own heap and ends within minutes, and the cause is not known. Leads are welcome.
-- **Apple 7**: there is no branch of its own. Apple 4–6 have to be reported first, and the gaps up to Apple 7 below filled. MetalFX's temporal upscaling and frame interpolation wait for it. The design is discussed in [#67](https://github.com/yzddmr6/TurnipMetal/issues/67).
+- **Apple 7**: the gaps up to Apple 7 below have to be filled first. MetalFX's temporal upscaling and frame interpolation wait for it. The design is discussed in [#67](https://github.com/yzddmr6/TurnipMetal/issues/67).
 - **Metal 3 and Mac Catalyst**: see [#54](https://github.com/yzddmr6/TurnipMetal/pull/54) and [#55](https://github.com/yzddmr6/TurnipMetal/pull/55).
 
 ## By family

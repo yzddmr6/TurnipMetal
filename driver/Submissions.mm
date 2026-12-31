@@ -216,16 +216,15 @@ uint64_t Submissions::newestUsing(AdrenoMemory *memory) {
     });
 }
 
-// A CAMetalLayer has a null set on a device that is not of the family Apple6, and programs pass it on.
 void Submissions::add(const id<MTLResidencySet> __unsafe_unretained *sets, NSUInteger count) {
     @synchronized(_state->residencySets) {
         for (NSUInteger i = 0; i < count; i++)
-            if (sets[i]) [_state->residencySets addObject:(AdrenoResidencySet *)sets[i]];
+            [_state->residencySets addObject:(AdrenoResidencySet *)sets[i]];
     }
 }
 void Submissions::remove(const id<MTLResidencySet> __unsafe_unretained *sets, NSUInteger count) {
     @synchronized(_state->residencySets) {
         for (NSUInteger i = 0; i < count; i++)
-            if (sets[i]) [_state->residencySets removeObject:(AdrenoResidencySet *)sets[i]];
+            [_state->residencySets removeObject:(AdrenoResidencySet *)sets[i]];
     }
 }

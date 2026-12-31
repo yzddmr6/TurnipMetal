@@ -16,10 +16,9 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 ## 报告的家族
 
-应用和系统框架按 GPU 家族决定走哪条代码。驱动现在报告 Apple 1–3、Mac 1–2、Common 1–3 和 Metal 4。
+应用和系统框架按 GPU 家族决定走哪条代码。驱动现在报告 Apple 1–6、Mac 1–2、Common 1–3 和 Metal 4。
 
-- **Apple 4–6**：下表里这几代的主要功能已经在 `dev` 里，报告家族的提交在草稿 PR [#71](https://github.com/yzddmr6/TurnipMetal/pull/71)。它还不能合入：报告这几代以后，WindowServer 会在几分钟内写坏自己的堆并退出，原因没有找到。欢迎提供线索。
-- **Apple 7**：没有单独的分支。先要 Apple 4–6 能报告，再补齐下表里 Apple 7 及以前的缺口；MetalFX 的时域放大和插帧在等它。总的设计讨论在 [#67](https://github.com/yzddmr6/TurnipMetal/issues/67)。
+- **Apple 7**：先补齐下表里 Apple 7 及以前的缺口；MetalFX 的时域放大和插帧在等它。总的设计讨论在 [#67](https://github.com/yzddmr6/TurnipMetal/issues/67)。
 - **Metal 3、Mac Catalyst**：见 [#54](https://github.com/yzddmr6/TurnipMetal/pull/54) 和 [#55](https://github.com/yzddmr6/TurnipMetal/pull/55)。
 
 ## 按家族统计

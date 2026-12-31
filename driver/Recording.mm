@@ -53,7 +53,6 @@ void Recording::failWithoutMemoryFor(NSString *what) {
 }
 
 void Recording::use(AdrenoResidencySet *set) {
-    if (!set) return;                                  // see Submissions::add
     os_unfair_lock_lock(&_lock);
     _residencySets.push_back(set);
     os_unfair_lock_unlock(&_lock);
