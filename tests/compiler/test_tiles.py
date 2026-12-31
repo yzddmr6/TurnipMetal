@@ -508,12 +508,148 @@ ret void
 
     def test_a_fragment_function_that_returns_a_pixel(self):
         header = lab.compile(air.assemble(self.WRITES), lab.FRAGMENT)[1]
-        self.assertEqual((12, True, True, 1), (header.imageblockBytes, header.ordered, header.testsFirst, header.arguments.readsTiles))
-        for source, why in ((self.WRITES.replace('!"air.imageblock_master"', '!"air.alias_implicit_imageblock", !"air.imageblock_master"'), 'shares the memory'),
-                            (self.WRITES.replace('!"air.render_target", i32 0, i32 0', '!"air.depth", !"air.any"').replace('<4 x float> zeroinitializer', 'float 0.0')
-                             .replace('<{ <4 x float>', '<{ float'), 'its depth')):
-            with self.subTest(why), self.assertRaisesRegex(lab.Refused, why):
-                lab.compile(air.assemble(source), lab.FRAGMENT)
+        self.assertEqual((12, 0, True, True, 1), (header.imageblockBytes, header.imageblockAlias, header.ordered, header.testsFirst, header.arguments.readsTiles))
+        with self.assertRaisesRegex(lab.Refused, 'its depth'):
+            lab.compile(air.assemble(self.WRITES.replace('!"air.render_target", i32 0, i32 0', '!"air.depth", !"air.any"')
+                                     .replace('<4 x float> zeroinitializer', 'float 0.0').replace('<{ <4 x float>', '<{ float')), lab.FRAGMENT)
+
+    def test_aliased_imageblock_passes_data_and_keeps_unaliased_attachments(self):
+        """Both full aliasing (alias_implicit_imageblock) and partial aliasing (alias_implicit_imageblock_render_target)."""
+        # Full alias: fragment writes explicit imageblock -> tile modifies it -> fragment reads it and writes color(0).
+        alias_all = '!"air.alias_implicit_imageblock", '
+        write_all = fragment('''%x0 = extractelement <4 x float> %position, i32 0
+%y0 = extractelement <4 x float> %position, i32 1
+%x = fptosi float %x0 to i32
+%y = fptosi float %y0 to i32
+%row = mul i32 %y, 100
+%count = add i32 %row, %x
+%depth = fadd float %x0, %y0
+%p0 = insertvalue { i32, float } undef, i32 %count, 0
+%p = insertvalue { i32, float } %p0, float %depth, 1
+%r = insertvalue <{ { i32, float } }> undef, { i32, float } %p, 0
+ret <{ { i32, float } }> %r''', [self.POSITION], (f'!{{{self.PIXEL.replace("!" + chr(34) + "air.imageblock_master" + chr(34), alias_all + "!" + chr(34) + "air.imageblock_master" + chr(34))}}}',), '<{ { i32, float } }>')
+        tile_all = self.TILE.replace('!"air.imageblock_data_size", i32 12', '!"air.imageblock_data_size", i32 12, !"air.alias_implicit_imageblock"')
+        read_all = self.READS.replace('!"air.imageblock_master"', '!"air.alias_implicit_imageblock", !"air.imageblock_master"')
+        self.assertEqual((12, 1), (lambda h: (h.imageblockBytes, h.imageblockAlias))(lab.compile(air.assemble(write_all), lab.FRAGMENT)[1]))
+        self.assertEqual((12, 1), (lambda h: (h.imageblockBytes, h.imageblockAlias))(lab.compile(air.assemble(read_all), lab.FRAGMENT)[1]))
+        pixels, sums = lab.Buffer(bytes(16 * SIZE * SIZE)), lab.Buffer(bytes(32 * 4))
+        tiles = lab.Buffer(struct.pack('<12I2Q', 2, 2, 1, 0, 0, 0, 8, 8, 2, 2, 16, 32, pixels.address, sums.address))
+        target = Target(lab.Heap())
+        draw(LAYERED, write_all, [target], tiles=(tiles.address, 0, 0))
+        nir, header = lab.compile(air.assemble(tile_all), lab.COMPUTE, samples=1)
+        self.assertEqual((12, 1), (header.imageblockBytes, header.imageblockAlias))
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), threadgroup={2: 16}, tiles=(tiles.address, 8, 8)), (2, 2, 1), (8, 8, 1))
+        draw(LAYERED, read_all, [target], tiles=(tiles.address, 0, 0), threadgroup={2: 16})
+        total = lambda x, y: sum(100 * (y // 8 * 8 + j) + x // 8 * 8 + i for j in range(8) for i in range(8))
+        self.assertEqual([(100 * (y // 8 * 8 + 7 - y % 8) + x // 8 * 8 + 7 - x % 8 + 5, x + y + 1, total(x, y), 1) for y in range(SIZE) for x in range(SIZE)],
+                         target.pixels(0))
+
+        # Partial alias from color(1): color(0) stays intact alongside explicit imageblock through fragment -> tile -> fragment.
+        alias_c1 = '!"air.alias_implicit_imageblock_render_target", i32 1, '
+        write_c1 = fragment('''%x0 = extractelement <4 x float> %position, i32 0
+%y0 = extractelement <4 x float> %position, i32 1
+%x = fptosi float %x0 to i32
+%y = fptosi float %y0 to i32
+%row = mul i32 %y, 100
+%count = add i32 %row, %x
+%c0 = insertelement <4 x float> <float 0.0, float 0.0, float 7.0, float 1.0>, float %x0, i32 0
+%c = insertelement <4 x float> %c0, float %y0, i32 1
+%p0 = insertvalue { i32, float } undef, i32 %count, 0
+%p = insertvalue { i32, float } %p0, float %x0, 1
+%r0 = insertvalue <{ <4 x float>, { i32, float } }> undef, <4 x float> %c, 0
+%r = insertvalue <{ <4 x float>, { i32, float } }> %r0, { i32, float } %p, 1
+ret <{ <4 x float>, { i32, float } }> %r''', [self.POSITION], ('!{!"air.render_target", i32 0, i32 0}', f'!{{{self.PIXEL.replace("!" + chr(34) + "air.imageblock_master" + chr(34), alias_c1 + "!" + chr(34) + "air.imageblock_master" + chr(34))}}}'), '<{ <4 x float>, { i32, float } }>')
+        tile_c1 = '''%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+%P = type { float, <2 x half>, i32 }
+declare <4 x float> @air.load.implicit_imageblock.v4f32(i32, <2 x i16>, i32, i16)
+declare void @air.store.implicit_imageblock.v4f32(<4 x float>, i32, <2 x i16>, i32, i16)
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
+define void @tile(%"struct.metal::_imageblock_base" %imp, %"struct.metal::_imageblock_base" %exp, <2 x i16> %at) {
+%c = call <4 x float> @air.load.implicit_imageblock.v4f32(i32 0, <2 x i16> %at, i32 0, i16 0)
+%pixel = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %at, i32 0, i16 0)
+%place = getelementptr %P, ptr addrspace(4) %pixel, i32 0, i32 2
+%count = load i32, ptr addrspace(4) %place
+%fc = sitofp i32 %count to float
+%z = extractelement <4 x float> %c, i32 2
+%nz = fadd float %z, %fc
+%out = insertelement <4 x float> %c, float %nz, i32 2
+call void @air.store.implicit_imageblock.v4f32(<4 x float> %out, i32 0, <2 x i16> %at, i32 0, i16 0)
+%next = add i32 %count, 3
+store i32 %next, ptr addrspace(4) %place
+ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @tile, !{}, !{!{i32 0, !"air.imageblock", !"implicit"},
+  !{i32 1, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 12, !"air.alias_implicit_imageblock_render_target", i32 1},
+  !{i32 2, !"air.thread_position_in_threadgroup"}}}
+'''
+        read_c1 = fragment('''%count = extractvalue { i32, float } %pixel, 0
+%fc = sitofp i32 %count to float
+%r = insertelement <4 x float> %c0, float %fc, i32 3
+ret <4 x float> %r''', [('<4 x float> %c0', '!"air.render_target", i32 0'),
+                         ('{ i32, float } %pixel', self.PIXEL.replace('!"air.imageblock_master"', alias_c1 + '!"air.imageblock_master"'))])
+        self.assertEqual(2, lab.compile(air.assemble(write_c1), lab.FRAGMENT)[1].imageblockAlias)
+        self.assertEqual(2, lab.compile(air.assemble(read_c1), lab.FRAGMENT)[1].imageblockAlias)
+        # Boundary attachment indices 0 and 7.
+        for index in (0, 7):
+            h = lab.compile(air.assemble(write_c1.replace('i32 1, !"air.imageblock_master"', f'i32 {index}, !"air.imageblock_master"')), lab.FRAGMENT)[1]
+            self.assertEqual(index + 1, h.imageblockAlias)
+        heap = lab.Heap()
+        pixels_c1 = lab.Buffer(bytes(16 * SIZE * SIZE))
+        tiles_c1 = lab.Buffer(struct.pack('<12I2Q', 2, 2, 1, 0, 0, 0, 8, 8, 2, 2, 16, 0, pixels_c1.address, 0))
+        c0 = Target(heap)
+        lab.gpu().gpu_attach(0, c0.slot)
+        draw(LAYERED, write_c1, [c0], tiles=(tiles_c1.address, 0, 0))
+        nir, header = lab.compile(air.assemble(tile_c1), lab.COMPUTE, samples=1)
+        self.assertEqual((12, 2, 1, 1), (header.imageblockBytes, header.imageblockAlias, header.readsAttachments, header.writesAttachments))
+        lab.dispatch(nir, header, lab.record(header, heap, tiles=(tiles_c1.address, 8, 8)), (2, 2, 1), (8, 8, 1))
+        draw(LAYERED, read_c1, [c0], tiles=(tiles_c1.address, 0, 0))
+        self.assertEqual([(x + 0.5, y + 0.5, 7 + 100 * y + x, 100 * y + x + 3) for y in range(SIZE) for x in range(SIZE)], c0.pixels(0))
+
+    def test_aliased_imageblock_refusals(self):
+        """Out-of-range indices, non-pass compute kernels, input/output alias mismatches, and overlapping implicit tile accesses."""
+        for bad in ('!"air.alias_implicit_imageblock_render_target", i32 8',
+                    '!"air.alias_implicit_imageblock_render_target", i32 -1',
+                    '!"air.alias_implicit_imageblock_render_target"'):
+            with self.subTest(fragment_out=bad), self.assertRaisesRegex(lab.Refused, 'outside Metal'):
+                lab.compile(air.assemble(self.WRITES.replace('!"air.imageblock_master"', f'{bad}, !"air.imageblock_master"')), lab.FRAGMENT)
+            with self.subTest(fragment_in=bad), self.assertRaisesRegex(lab.Refused, 'outside Metal'):
+                lab.compile(air.assemble(self.READS.replace('!"air.imageblock_master"', f'{bad}, !"air.imageblock_master"')), lab.FRAGMENT)
+            with self.subTest(tile=bad), self.assertRaisesRegex(lab.Refused, 'outside Metal'):
+                lab.compile(air.assemble(self.TILE.replace('!"air.imageblock_data_size", i32 12', f'!"air.imageblock_data_size", i32 12, {bad}')), lab.COMPUTE, samples=1)
+        # Ordinary compute dispatch (samples=0) cannot alias colour attachments.
+        for attr in ('!"air.alias_implicit_imageblock"', '!"air.alias_implicit_imageblock_render_target", i32 0'):
+            with self.subTest(compute=attr), self.assertRaisesRegex(lab.Refused, 'render pass'):
+                lab.compile(air.assemble(self.TILE.replace('!"air.imageblock_data_size", i32 12', f'!"air.imageblock_data_size", i32 12, {attr}')), lab.COMPUTE, samples=0)
+        # Fragment input and output aliasing different colour attachments.
+        for in_attr, out_attr in (('', '!"air.alias_implicit_imageblock", '),
+                                  ('!"air.alias_implicit_imageblock", ', '!"air.alias_implicit_imageblock_render_target", i32 1, ')):
+            mismatch = fragment('''%r = insertvalue <{ { i32, float } }> undef, { i32, float } %pixel, 0
+ret <{ { i32, float } }> %r''',
+                                [('{ i32, float } %pixel', self.PIXEL.replace('!"air.imageblock_master"', f'{in_attr}!"air.imageblock_master"'))],
+                                (f'!{{{self.PIXEL.replace("!" + chr(34) + "air.imageblock_master" + chr(34), out_attr + "!" + chr(34) + "air.imageblock_master" + chr(34))}}}',),
+                                '<{ { i32, float } }>')
+            with self.subTest(mismatch=(in_attr, out_attr)), self.assertRaisesRegex(lab.Refused, 'different colour attachments'):
+                lab.compile(air.assemble(mismatch), lab.FRAGMENT)
+        # Tile kernel accessing an implicit colour attachment that the explicit imageblock aliases.
+        overlap_tile = '''%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+declare <4 x float> @air.load.implicit_imageblock.v4f32(i32, <2 x i16>, i32, i16)
+define void @tile(%"struct.metal::_imageblock_base" %imp, %"struct.metal::_imageblock_base" %exp, <2 x i16> %at) {
+%c = call <4 x float> @air.load.implicit_imageblock.v4f32(i32 ATTACHMENT, <2 x i16> %at, i32 0, i16 0)
+ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @tile, !{}, !{!{i32 0, !"air.imageblock", !"implicit"},
+  !{i32 1, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 12, ALIAS},
+  !{i32 2, !"air.thread_position_in_threadgroup"}}}
+'''
+        for alias, attachment in (('!"air.alias_implicit_imageblock"', 0), ('!"air.alias_implicit_imageblock_render_target", i32 1', 1)):
+            with self.subTest(overlap=(alias, attachment)), self.assertRaisesRegex(lab.Refused, 'explicit imageblock aliases'):
+                lab.compile(air.assemble(overlap_tile.replace('ALIAS', alias).replace('ATTACHMENT', str(attachment))), lab.COMPUTE, samples=1)
+        # Alias metadata on an implicit imageblock argument is refused.
+        bad_implicit = overlap_tile.replace('!"air.imageblock", !"implicit"', '!"air.imageblock", !"implicit", !"air.alias_implicit_imageblock"').replace(', ALIAS', '').replace('ATTACHMENT', '0')
+        with self.assertRaisesRegex(lab.Refused, 'cannot alias'):
+            lab.compile(air.assemble(bad_implicit), lab.COMPUTE, samples=1)
 
 
 if __name__ == '__main__':

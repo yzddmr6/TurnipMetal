@@ -169,6 +169,8 @@ Texel texelOf(const Call &c, unsigned first) {         // the operands from ther
     if (!c.t.isTile()) c.refuse("is only there in a tile function of a render pass");
     const unsigned attachment = c.immediate(first);
     if (attachment > 7) c.refuse("names colour attachment " + std::to_string(attachment) + ", above Metal's limit");
+    if (c.t.stage.imageblockAlias && attachment >= c.t.stage.imageblockAlias - 1u)
+        c.refuse("uses colour attachment " + std::to_string(attachment) + ", which the explicit imageblock aliases");
     auto *b = c.b();
     nir_def *corner = nir_imul(b, c.t.tile(), c.t.tileWords(offsetof(shader::Tiles, size), 2));
     return {attachment, nir_iadd(b, corner, nir_u2u32(b, c.def(first + 1)))};
@@ -287,6 +289,7 @@ Value imageblockSize(const Call &c) {
 void Translator::eachOfPixel(const Item &item, llvm::Type *t, llvm::function_ref<void(unsigned, llvm::Type *, nir_deref_instr *)> visit) {
     auto *structure = dyn_cast<llvm::StructType>(t);
     if (!structure) throw Refusal("The imageblock " + item.name() + " has a form that is not supported");
+    recordImageblockAlias(item);
     const auto here = item.members("struct_type_info"), all = item.members(item.has("imageblock_master") ? "imageblock_master" : "struct_type_info");
     const uint32_t align = item.value("arg_type_align_size").value_or(4);
     for (auto &member : all) stage.imageblockBytes = std::max<uint32_t>(stage.imageblockBytes, llvm::alignTo(member.offset + member.bytes, align));

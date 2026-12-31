@@ -215,6 +215,8 @@ private:
     bool readTable(nir_builder *, nir_intrinsic_instr *);
 
     // stage_io.cpp
+    uint8_t imageblockAlias(const Item &) const;
+    void recordImageblockAlias(const Item &);
     void assignArguments();
     Value argument(const Input &);
     std::optional<unsigned> varying(const Item &);
@@ -273,6 +275,7 @@ private:
     struct Table { uint32_t offset; unsigned first; bool addresses; };
     std::unordered_map<const nir_variable *, Table> tables;               // resource arrays, which stay in the record: variables of nir_var_uniform
     bool privateResources = false;                     // whether pointers to resources may lead to the function's own memory
+    bool hasImageblock = false;                        // whether an explicit imageblock input or output has been recorded
     const Table *tableOf(nir_deref_instr *);
     const Table *tableOf(nir_def *place) { return nir_def_instr(place)->type == nir_instr_type_deref ? tableOf(nir_def_as_deref(place)) : nullptr; }
     nir_def *tableEntry(nir_builder *, const Table &, nir_def *at);

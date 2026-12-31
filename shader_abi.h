@@ -519,6 +519,7 @@ struct CompiledStage {
     uint8_t readsAttachments;                          // fragment: colour attachments it reads
     uint8_t writesAttachments;
     uint8_t drawsAttachments;                          // tile functions: those that take another draw, see Tiles
+    uint8_t imageblockAlias;                           // 0: none; 1..8: aliases colour attachments from (imageblockAlias - 1) on
     bool ordered;                                      // fragment: overlapping ones take turns, for memory in a raster order group
     bool testsFirst;                                   // fragment: only those that pass the depth and stencil tests may write memory
     uint8_t corners;                                   // mesh: of a primitive

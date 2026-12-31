@@ -55,6 +55,7 @@ struct KernelFunction {
     bool _scalesFactors;
     float _mostFactor;
     uint8_t _usedColors;                               // the colour attachments its fragments or tiles read or may write
+    uint8_t _imageblockAlias;                          // shader::CompiledStage::imageblockAlias
     uint32_t _imageblockBytes;                         // of a sample, for an imageblock whose layout its functions give
     bool _takesCommands;                               // from indirect command buffers
     bool _amplifies;                                   // its vertices may be of two views, see shader::viewPlace

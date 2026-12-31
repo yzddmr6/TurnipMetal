@@ -105,7 +105,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
-| Imageblocks | 🟡 | alias_implicit_imageblock，以及和深度或模板一起返回的显式 imageblock。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | `tile.imageblock`、`tile.explicit-imageblock`、`tile.samples-and-layers`、`compute.imageblocks` |
+| Imageblocks | 🟡 | 和深度或模板一起返回的显式 imageblock。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | `tile.imageblock`、`tile.explicit-imageblock`、`tile.samples-and-layers`、`compute.imageblocks`、`tile.aliased-imageblock` |
 | Tile shaders | 🟡 | 用片元函数作瓦片函数，MetalFX 插帧需要它。 | [#69](https://github.com/yzddmr6/TurnipMetal/issues/69) | `tile.threadgroup-memory`、`tile.reduction`、`tile.same-pipeline`、`tile.parallel-encoders`、`tile.draws-in-a-corner`、`tile.metal-4`、`texture.formats-tile-function` |
 | Quad-scoped permute operations | 🔵 | quad_broadcast 和 quad_shuffle 没有全部核对。 | | |
 | Read/write cube map textures in functions | 🔵 | 读和写分别测过，没有测 access::read_write。 | | |

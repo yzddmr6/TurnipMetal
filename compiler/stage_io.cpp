@@ -104,9 +104,28 @@ static bool keepsPrivateResources(const llvm::Module &module) {
     return false;
 }
 
-static void refuseAliased(const Item &imageblock) {
-    for (auto *key : {"alias_implicit_imageblock", "alias_implicit_imageblock_color"})
-        if (imageblock.has(key)) throw Refusal("The imageblock " + imageblock.name() + ", which shares the memory of colour attachments, is not supported");
+// 0: none; 1..8: aliases colour attachments from (value - 1) on.
+uint8_t Translator::imageblockAlias(const Item &imageblock) const {
+    uint8_t alias = 0;
+    if (imageblock.has("alias_implicit_imageblock")) alias = 1;
+    if (imageblock.has("alias_implicit_imageblock_render_target")) {
+        const auto target = imageblock.value("alias_implicit_imageblock_render_target");
+        if (!target || *target < 0 || *target > 7)
+            throw Refusal("The imageblock " + imageblock.name() + " aliases colour attachment " +
+                          (target ? std::to_string(*target) : std::string("of unknown index")) + ", outside Metal's limit");
+        if (!alias) alias = uint8_t(*target + 1);
+    }
+    if (alias && !inPass())
+        throw Refusal("The imageblock " + imageblock.name() + ", which shares the memory of colour attachments, is only there in a render pass");
+    return alias;
+}
+
+void Translator::recordImageblockAlias(const Item &imageblock) {
+    const uint8_t alias = imageblockAlias(imageblock);
+    if (hasImageblock && stage.imageblockAlias != alias)
+        throw Refusal("The imageblock " + imageblock.name() + " aliases different colour attachments on input and output");
+    hasImageblock = true;
+    stage.imageblockAlias = alias;
 }
 
 // Every index has to be known before the first argument is read, because each one's place depends on the others.
@@ -118,9 +137,11 @@ void Translator::assignArguments() {
         if (input.kind() == "imageblock" && input.semantic() == "explicit") {        // which the calls do not name
             if (key.takesCommands) throw Refusal("The imageblock " + input.name() + ", which has an explicit layout, is not supported in the dispatches of indirect command buffers");
             stage.imageblockBytes = input.value("imageblock_data_size").value_or(0);
+            recordImageblockAlias(input);
             if (!isTile()) a.threadgroupBuffers |= 1u << shader::imageblockMemory;
-        }
-        refuseAliased(input);
+        } else if (input.kind() == "imageblock_data") imageblockAlias(input);
+        else if (input.has("alias_implicit_imageblock") || input.has("alias_implicit_imageblock_render_target"))
+            throw Refusal("The argument " + input.name() + " cannot alias the implicit imageblock");
         if (input.argument->use_empty()) continue;
         if (input.kind() == "buffer_stride") a.strides |= 1u << input.location();
         if (!isResource(input.kind())) continue;
@@ -662,7 +683,6 @@ void Translator::output(const Item &item, const Value &value, llvm::Type *t) {
         return;
     }
     if (kind == "imageblock_data") {
-        refuseAliased(item);
         stage.testsFirst = true;
         return eachOfPixel(item, t, [&](unsigned member, llvm::Type *type, nir_deref_instr *place) { store(place, type, value.members.at(member), 0); });
     }

@@ -442,6 +442,200 @@ kernel void place(imageblock<Pixel, imageblock_layout_implicit> block, constant 
     });
 }
 
+// Explicit imageblocks that alias the implicit imageblock completely ([[alias_implicit_imageblock]]) or from a colour attachment on
+// ([[alias_implicit_imageblock_color(n)]]): data flows across fragment and tile stages, unaliased attachments keep their values, and
+// imageblockSampleLength reflects the overlap.
+void aliased() {
+    id<MTLLibrary> functions = library(@R"metal(
+struct Large {
+    float4 a [[raster_order_group(0)]];
+    float4 b [[raster_order_group(0)]];
+    float4 c [[raster_order_group(0)]];
+    float4 d [[raster_order_group(0)]];
+    float4 e [[raster_order_group(0)]];
+};
+struct Medium {
+    float4 a [[raster_order_group(0)]];
+    float4 b [[raster_order_group(0)]];
+    float4 c [[raster_order_group(0)]];
+    float4 d [[raster_order_group(0)]];
+};
+struct Surface {
+    float4 value [[raster_order_group(0)]];
+    uint tag [[raster_order_group(0)]];
+};
+struct Color0 { float4 base [[color(0)]]; };
+struct Place {
+    float4 position [[position]];
+    uint layer [[render_target_array_index]];
+};
+struct OutAll { Large data [[imageblock_data, alias_implicit_imageblock]]; };
+struct OutAllMedium { Medium data [[imageblock_data, alias_implicit_imageblock]]; };
+struct OutC2Medium { Medium data [[imageblock_data, alias_implicit_imageblock_color(2)]]; };
+struct OutPlainMedium { Medium data [[imageblock_data]]; };
+struct OutC1Large { Large data [[imageblock_data, alias_implicit_imageblock_color(1)]]; };
+struct OutPartial {
+    float4 base [[color(0)]];
+    Surface surface [[imageblock_data, alias_implicit_imageblock_color(1)]];
+};
+vertex Place v(uint id [[vertex_id]], uint layer [[instance_id]]) { return {cover(id), layer}; }
+
+fragment OutAll write_all(Place in [[stage_in]]) {
+    const float2 p = floor(in.position.xy);
+    return {{float4(p, 1, 2), float4(p.x + 3, p.y + 4, 5, 6), float4(7, 8, 9, 10), float4(11, 12, 13, 14), float4(15, 16, 17, 18)}};
+}
+kernel void step_all(imageblock<Large, imageblock_layout_explicit> block [[alias_implicit_imageblock]],
+                     ushort2 at [[thread_position_in_threadgroup]]) {
+    const ushort2 size = ushort2(block.get_width(), block.get_height());
+    const float4 other = block.data(size - 1 - at)->a;
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    threadgroup_imageblock Large *mine = block.data(at);
+    mine->a = float4(other.xy, mine->b.x + mine->e.w, mine->c.z + mine->d.y);
+}
+fragment float4 read_all(Large data [[imageblock_data, alias_implicit_imageblock]]) { return data.a; }
+
+fragment OutAllMedium write_med_all() { return {{float4(1), float4(2), float4(3), float4(4)}}; }
+fragment OutC2Medium write_med_c2() { return {{float4(1), float4(2), float4(3), float4(4)}}; }
+fragment OutPlainMedium write_med_plain() { return {{float4(1), float4(2), float4(3), float4(4)}}; }
+fragment OutC1Large write_large_c1() { return {{float4(1), float4(2), float4(3), float4(4), float4(5)}}; }
+kernel void tile_med_all(imageblock<Medium, imageblock_layout_explicit> b [[alias_implicit_imageblock]], ushort2 at [[thread_position_in_threadgroup]]) { b.data(at)->a = float4(1); }
+kernel void tile_med_c2(imageblock<Medium, imageblock_layout_explicit> b [[alias_implicit_imageblock_color(2)]], ushort2 at [[thread_position_in_threadgroup]]) { b.data(at)->a = float4(1); }
+kernel void tile_med_plain(imageblock<Medium, imageblock_layout_explicit> b, ushort2 at [[thread_position_in_threadgroup]]) { b.data(at)->a = float4(1); }
+
+fragment OutPartial write_partial(Place in [[stage_in]], uint sample [[sample_id]]) {
+    const float2 p = floor(in.position.xy);
+    return {float4(p, float(sample), float(in.layer)), {float4(10, 20, float(sample + 1), float(in.layer + 2)), in.layer * 100 + sample}};
+}
+kernel void combine_partial(imageblock<Color0, imageblock_layout_implicit> colors,
+                            imageblock<Surface, imageblock_layout_explicit> surfaces [[alias_implicit_imageblock_color(1)]],
+                            ushort2 at [[thread_position_in_threadgroup]]) {
+    for (ushort s = 0; s < colors.get_num_samples(); s++) {
+        Color0 c = colors.read(at, s, imageblock_data_rate::sample);
+        threadgroup_imageblock Surface *one = surfaces.data(at, s, imageblock_data_rate::sample);
+        c.base += one->value;
+        colors.write(c, at, s, imageblock_data_rate::sample);
+        one->tag += 1000;
+    }
+}
+fragment float4 read_partial(float4 base [[color(0)]], Surface surface [[imageblock_data, alias_implicit_imageblock_color(1)]]) {
+    return base + float4(0, 0, float(surface.tag), 0);
+}
+kernel void read_ms(texture2d_ms_array<float> colors [[texture(0)]], device float4 *out [[buffer(0)]], uint3 at [[thread_position_in_grid]]) {
+    const uint samples = colors.get_num_samples(), i = (at.z * colors.get_height() + at.y) * colors.get_width() + at.x;
+    for (uint s = 0; s < samples; s++) out[i * samples + s] = colors.read(at.xy, at.z, s);
+}
+)metal");
+
+    // 1. Sample-length budget checks: 4 x RGBA32Float (64 B) with 80 B aliased explicit stays <= 128 B, and aliasing strictly lowers length.
+    const std::vector<MTLPixelFormat> four(4, MTLPixelFormatRGBA32Float);
+    id<MTLRenderPipelineState> writesAll = drawing(functions, @"write_all", four), readsAll = drawing(functions, @"read_all", four);
+    id<MTLRenderPipelineState> stepsAll = tilePipeline(functions, @"step_all", four);
+    id<MTLRenderPipelineState> writesLargeC1 = drawing(functions, @"write_large_c1", four);
+    expect(writesAll.imageblockSampleLength >= 80 && writesAll.imageblockSampleLength <= 128,
+           @"aliased 80 B layout beside 64 B colours reports imageblockSampleLength %lu", writesAll.imageblockSampleLength);
+    expect(stepsAll.imageblockSampleLength >= 80 && stepsAll.imageblockSampleLength <= 128,
+           @"aliased 80 B tile layout beside 64 B colours reports imageblockSampleLength %lu", stepsAll.imageblockSampleLength);
+    expect(writesLargeC1.imageblockSampleLength >= 96 && writesLargeC1.imageblockSampleLength <= 128,
+           @"color(1)-aliased 80 B layout beside 64 B colours reports imageblockSampleLength %lu", writesLargeC1.imageblockSampleLength);
+    id<MTLRenderPipelineState> medAll = drawing(functions, @"write_med_all", four), medC2 = drawing(functions, @"write_med_c2", four);
+    id<MTLRenderPipelineState> medPlain = drawing(functions, @"write_med_plain", four);
+    expect(medAll.imageblockSampleLength < medC2.imageblockSampleLength && medC2.imageblockSampleLength < medPlain.imageblockSampleLength,
+           @"fragment imageblockSampleLength order: all=%lu, color(2)=%lu, plain=%lu",
+           medAll.imageblockSampleLength, medC2.imageblockSampleLength, medPlain.imageblockSampleLength);
+    id<MTLRenderPipelineState> tileMedAll = tilePipeline(functions, @"tile_med_all", four), tileMedC2 = tilePipeline(functions, @"tile_med_c2", four);
+    id<MTLRenderPipelineState> tileMedPlain = tilePipeline(functions, @"tile_med_plain", four);
+    expect(tileMedAll.imageblockSampleLength < tileMedC2.imageblockSampleLength && tileMedC2.imageblockSampleLength < tileMedPlain.imageblockSampleLength,
+           @"tile imageblockSampleLength order: all=%lu, color(2)=%lu, plain=%lu",
+           tileMedAll.imageblockSampleLength, tileMedC2.imageblockSampleLength, tileMedPlain.imageblockSampleLength);
+
+    // 2. Full alias end-to-end: fragment write -> tile trade -> fragment read to color(0).
+    constexpr int across = 256, down = 192;
+    id<MTLTexture> image = target(across, down);
+    MTLRenderPassDescriptor *allPass = passTo(image);
+    for (NSUInteger i = 1; i < 4; i++) {
+        allPass.colorAttachments[i].texture = memoryless(across, down, MTLPixelFormatRGBA32Float);
+        allPass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+        allPass.colorAttachments[i].storeAction = MTLStoreActionDontCare;
+    }
+    allPass.imageblockSampleLength = std::max({writesAll.imageblockSampleLength, stepsAll.imageblockSampleLength, readsAll.imageblockSampleLength});
+    __block int tileWidth = 0, tileHeight = 0;
+    render(allPass, ^(id<MTLRenderCommandEncoder> encoder) {
+        tileWidth = int(encoder.tileWidth);
+        tileHeight = int(encoder.tileHeight);
+        draw(encoder, writesAll);
+        dispatchTiles(encoder, stepsAll);
+        draw(encoder, readsAll);
+    });
+    require(tileWidth && tileHeight, @"the pass has tiles of %dx%d", tileWidth, tileHeight);
+    expectPixels(image, @"alias_implicit_imageblock", ^Color(int x, int y) {
+        const int ox = x / tileWidth * tileWidth + tileWidth - 1 - x % tileWidth;
+        const int oy = y / tileHeight * tileHeight + tileHeight - 1 - y % tileHeight;
+        return {float(ox), float(oy), float(x + 3 + 18), float(9 + 12)};
+    });
+
+    // 3. Partial alias from color(1): unaliased color(0) stays intact alongside explicit imageblock, single-sample and MSAA + layers.
+    const std::vector<MTLPixelFormat> two{MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Float};
+    for (NSUInteger samples : {1ul, 4ul}) {
+        if (samples > 1 && ![device supportsTextureSampleCount:samples]) continue;
+        const NSUInteger layers = samples > 1 ? 2 : 1;
+        id<MTLRenderPipelineState> writes = drawing(functions, @"write_partial", two, false, samples);
+        id<MTLRenderPipelineState> combines = tilePipeline(functions, @"combine_partial", two, true, samples);
+        id<MTLRenderPipelineState> reads = drawing(functions, @"read_partial", two, false, samples);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.renderTargetArrayLength = layers;
+        pass.imageblockSampleLength = std::max({writes.imageblockSampleLength, combines.imageblockSampleLength, reads.imageblockSampleLength});
+        id<MTLTexture> c0;
+        if (samples == 1) {
+            c0 = target(across, down);
+            pass.colorAttachments[0].texture = c0;
+            pass.colorAttachments[1].texture = memoryless(across, down, MTLPixelFormatRGBA32Float);
+        } else {
+            MTLTextureDescriptor *d = textureDescriptor(MTLPixelFormatRGBA32Float, across, down);
+            d.textureType = MTLTextureType2DMultisampleArray;
+            d.sampleCount = samples;
+            d.arrayLength = layers;
+            c0 = texture(d);
+            pass.colorAttachments[0].texture = c0;
+            MTLTextureDescriptor *m = [d copy];
+            m.usage = MTLTextureUsageRenderTarget;
+            m.storageMode = MTLStorageModeMemoryless;
+            pass.colorAttachments[1].texture = texture(m);
+        }
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+        render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setRenderPipelineState:writes];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+            dispatchTiles(encoder, combines);
+            [encoder setRenderPipelineState:reads];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+        });
+        if (samples == 1) {
+            expectPixels(c0, @"alias_implicit_imageblock_color(1), 1 sample", ^Color(int x, int y) {
+                return {float(x + 10), float(y + 20), float(1 + 1000), float(2)};
+            });
+            continue;
+        }
+        id<MTLBuffer> out = buffer(across * down * layers * samples * sizeof(Color));
+        dispatch(kernel(functions, @"read_ms"), MTLSizeMake(across, down, layers), ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setTexture:c0 atIndex:0];
+            [encoder setBuffer:out offset:0 atIndex:0];
+        });
+        std::vector<Color> got(contents<Color>(out), contents<Color>(out) + across * down * layers * samples);
+        const int each = int(samples);
+        expectPixels(got, across * each, @"alias_implicit_imageblock_color(1), 4 samples x 2 layers", ^Color(int at, int y) {
+            const int sample = at % each, x = at / each, layer = y / down, py = y % down;
+            return {float(x + 10), float(py + 20), float(sample + (sample + 1) + layer * 100 + sample + 1000), float(layer + (layer + 2))};
+        });
+    }
+}
+
+PARTNER(aliasedAgain) {
+    aliased();
+    channel.send(1);
+}
 PARTNER(cornerAgain) {
     corner();
     channel.send(1);
@@ -484,6 +678,11 @@ CASE("tile.imageblock", 60) {
 CASE("tile.explicit-imageblock", 60) {
     defer();
     again("deferAgain");
+}
+
+CASE("tile.aliased-imageblock", 60) {
+    aliased();
+    again("aliasedAgain");
 }
 
 CASE("tile.threadgroup-memory") {
