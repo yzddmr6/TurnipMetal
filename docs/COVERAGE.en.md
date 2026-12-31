@@ -32,7 +32,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apple 2 | 19 | 7 | 1 | 1 | 0 | 2 |
 | Apple 3 | 13 | 1 | 4 | 0 | 0 | 1 |
-| Apple 4 | 7 | 3 | 2 | 0 | 0 | 0 |
+| Apple 4 | 8 | 3 | 1 | 0 | 0 | 0 |
 | Apple 5 | 5 | 1 | 2 | 0 | 0 | 1 |
 | Apple 6 | 8 | 4 | 6 | 2 | 0 | 0 |
 | Apple 7 | 18 | 4 | 3 | 2 | 0 | 1 |
@@ -40,7 +40,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 0 | 4 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **80** | **25** | **21** | **13** | **2** | **6** |
+| **All** | **81** | **25** | **20** | **13** | **2** | **6** |
 
 ### Apple 2
 
@@ -106,12 +106,12 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
 | Imageblocks | 🟡 | alias_implicit_imageblock, and an explicit imageblock returned together with depth or stencil. | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | `tile.imageblock`, `tile.explicit-imageblock`, `tile.samples-and-layers`, `compute.imageblocks` |
-| Tile shaders | 🟡 | A fragment function as the tile function. MetalFX frame interpolation needs it. | [#69](https://github.com/yzddmr6/TurnipMetal/issues/69) | `tile.threadgroup-memory`, `tile.reduction`, `tile.same-pipeline`, `tile.parallel-encoders`, `tile.draws-in-a-corner`, `tile.metal-4`, `texture.formats-tile-function` |
 | Quad-scoped permute operations | 🔵 | quad_broadcast and quad_shuffle are not all checked. | | |
 | Read/write cube map textures in functions | 🔵 | Reading and writing cubes are checked apart, access::read_write is not. | | |
 | Relaxed math | 🔵 | No case sets MTLMathModeRelaxed. | | |
 | Cube map texture arrays | ✅ | | | `texture.dimensions-read`, `texture.dimensions-write` |
 | Read/write textures in functions | ✅ | | | `texture.read-write-access`, `blend.raster-order` |
+| Tile shaders | ✅ | | | `tile.threadgroup-memory`, `tile.reduction`, `tile.same-pipeline`, `tile.parallel-encoders`, `tile.draws-in-a-corner`, `tile.metal-4`, `texture.formats-tile-function`, `tile.fragment-resources`, `tile.fragment-barrier`, `tile.fragment-state-isolation`, `tile.fragment-layers-and-msaa`, `tile.fragment-imageblock-and-metal4` |
 | Imageblock sample coverage control | ✅ | | | `tile.samples-and-layers`, `tile.packed-formats` |
 | Post-depth coverage | ✅ | | | `msaa.coverage-behind-the-tests` |
 | Raster order groups | ✅ | | | `blend.raster-order` |
@@ -130,7 +130,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Multiple viewports | ✅ | | | `raster.viewport-array` |
 | Stencil resolve | ✅ | | | `msaa.depth-and-stencil-resolve`, `depth-stencil.resolves-apart` |
 | Nonsquare tile dispatch | ✅ | | | `tile.reduction` |
-| MetalFX frame interpolation | ⚙️ | The framework's own shaders. It asks for Apple7 and for a fragment function as the tile function. | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX frame interpolation | ⚙️ | The framework's own shaders. It asks for Apple7. | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
 
 ### Apple 6
 

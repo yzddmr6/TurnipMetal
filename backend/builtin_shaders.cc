@@ -282,6 +282,22 @@ nir_shader *step(const nir_shader_compiler_options *options, void (*work)(const 
     return b.shader;
 }
 
+// A triangle over the whole viewport for every layer, from three vertices without inputs, for fragment-based tile pipelines.
+nir_shader *fullscreenVertex(const nir_shader_compiler_options *options) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fullscreen_vs");
+    nir_def *id = nir_load_vertex_id(&b);
+    nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), nir_imm_float(&b, 3), nir_imm_float(&b, -1));
+    nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), nir_imm_float(&b, 3), nir_imm_float(&b, -1));
+    nir_variable *position = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+    position->data.location = VARYING_SLOT_POS;
+    nir_store_var(&b, position, nir_vec4(&b, x, y, nir_imm_float(&b, 0), nir_imm_float(&b, 1)), 0xf);
+    nir_variable *layer = nir_variable_create(b.shader, nir_var_shader_out, glsl_int_type(), "layer");
+    layer->data.location = VARYING_SLOT_LAYER;
+    nir_store_var(&b, layer, nir_load_instance_id(&b), 1);
+    nir_shader_gather_info(b.shader, b.impl);
+    return b.shader;
+}
+
 // ---- printing
 
 void print(const char *name, unsigned index, std::span<const uint8_t> bytes) {
@@ -312,19 +328,20 @@ size_t print(const char *name, unsigned index, struct tu_shader *shader) {
     return size;
 }
 
-size_t printStep(struct tu_compiler &compiler, unsigned index, void (*work)(const Rows &)) {
-    nir_shader *nir = step(ir3_get_compiler_options(compiler.ir3), work), *stages[MESA_SHADER_STAGES] = {nullptr};
+size_t printStage(struct tu_compiler &compiler, const char *name, unsigned index, nir_shader *nir) {
+    const mesa_shader_stage stage = nir->info.stage;
+    nir_shader *stages[MESA_SHADER_STAGES] = {nullptr};
     struct tu_shader_key keys[MESA_SHADER_STAGES] = {};
     struct tu_shader *compiled[MESA_SHADER_STAGES] = {nullptr};
     VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES] = {};
     struct tu_pipeline_layout layout = {};
     layout.push_constant_size = shader::pushConstantBytes(false);
-    stages[MESA_SHADER_COMPUTE] = nir;
-    tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
-    tu_preprocess_nir(&compiler, nir, &keys[MESA_SHADER_COMPUTE]);
+    stages[stage] = nir;
+    tu_shader_key_subgroup_size(&keys[stage], false, false, nullptr, &compiler);
+    tu_preprocess_nir(&compiler, nir, &keys[stage]);
     if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
         return 0;
-    return print("adreno_step", index, compiled[MESA_SHADER_COMPUTE]);
+    return print(name, index, compiled[stage]);
 }
 
 bool printBuilders(const struct tu_compiler &compiler, uint32_t threads) {
@@ -370,11 +387,13 @@ int main() {
     static_assert(std::size(steps) == size_t(adreno::Step::Count));
     size_t bytes[std::size(steps)];
     for (unsigned i = 0; i < std::size(steps); i++)
-        if (!(bytes[i] = printStep(compiler, i, steps[i])))
+        if (!(bytes[i] = printStage(compiler, "adreno_step", i, step(ir3_get_compiler_options(compiler.ir3), steps[i]))))
             return 1;
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_steps[] = {\n");
     for (unsigned i = 0; i < std::size(steps); i++)
         printf("{adreno_step_%u, %zu},\n", i, bytes[i]);
     printf("};\n");
+    if (!printStage(compiler, "adreno_fullscreen_vs", 0, fullscreenVertex(ir3_get_compiler_options(compiler.ir3))))
+        return 1;
     return printBuilders(compiler, info.threadsize_base) ? 0 : 1;
 }

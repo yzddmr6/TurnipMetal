@@ -99,19 +99,22 @@ shader::CompileKey meshKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFuncti
 }
 
 shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
+    const bool fragment = descriptor.tileFunction.functionType == MTLFunctionTypeFragment;
     shader::CompileKey key = {
-        .stage = shader::Stage::Compute,
+        .stage = fragment ? shader::Stage::Fragment : shader::Stage::Compute,
         .samples = uint8_t(std::max<NSUInteger>(descriptor.rasterSampleCount, 1)),
+        .amplification = uint8_t(fragment),
         .deeperCalls = deeperCalls(descriptor.maxCallStackDepth),
+        .codedTextures = fragment ? wantedCodedTextures : 0,
     };
-    setThreads(key, descriptor.requiredThreadsPerThreadgroup);
+    if (!fragment) setThreads(key, descriptor.requiredThreadsPerThreadgroup);
     for (unsigned i = 0; i < 8; i++) {
         const MTLPixelFormat color = descriptor.colorAttachments[i].pixelFormat;
         const format::Info &info = format::info(color);
-        const bool srgb = format::twin(color) < color;                      // of the two, Metal counts sRGB last
+        const bool srgb = !fragment && format::twin(color) < color;         // hardware handles sRGB for fragment shaders
         key.setColorCode(i, info.values == format::Values::Signed ? shader::ColorCode::Signed : srgb ? shader::ColorCode::Srgb
                             : color == MTLPixelFormatBGR10_XR ? shader::ColorCode::Coded : shader::ColorCode::Plain);
-        if (key.samples > 1 || format::isPacked(info)) key.drawnFormats[i] = format::info(srgb ? format::twin(color) : color).format;
+        if (!fragment && (key.samples > 1 || format::isPacked(info))) key.drawnFormats[i] = format::info(srgb ? format::twin(color) : color).format;
     }
     return key;
 }

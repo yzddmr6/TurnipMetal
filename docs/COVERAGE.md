@@ -32,7 +32,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Apple 2 | 19 | 7 | 1 | 1 | 0 | 2 |
 | Apple 3 | 13 | 1 | 4 | 0 | 0 | 1 |
-| Apple 4 | 7 | 3 | 2 | 0 | 0 | 0 |
+| Apple 4 | 8 | 3 | 1 | 0 | 0 | 0 |
 | Apple 5 | 5 | 1 | 2 | 0 | 0 | 1 |
 | Apple 6 | 8 | 4 | 6 | 2 | 0 | 0 |
 | Apple 7 | 18 | 4 | 3 | 2 | 0 | 1 |
@@ -40,7 +40,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 0 | 4 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **80** | **25** | **21** | **13** | **2** | **6** |
+| **合计** | **81** | **25** | **20** | **13** | **2** | **6** |
 
 ### Apple 2
 
@@ -106,12 +106,12 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
 | Imageblocks | 🟡 | alias_implicit_imageblock，以及和深度或模板一起返回的显式 imageblock。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | `tile.imageblock`、`tile.explicit-imageblock`、`tile.samples-and-layers`、`compute.imageblocks` |
-| Tile shaders | 🟡 | 用片元函数作瓦片函数，MetalFX 插帧需要它。 | [#69](https://github.com/yzddmr6/TurnipMetal/issues/69) | `tile.threadgroup-memory`、`tile.reduction`、`tile.same-pipeline`、`tile.parallel-encoders`、`tile.draws-in-a-corner`、`tile.metal-4`、`texture.formats-tile-function` |
 | Quad-scoped permute operations | 🔵 | quad_broadcast 和 quad_shuffle 没有全部核对。 | | |
 | Read/write cube map textures in functions | 🔵 | 读和写分别测过，没有测 access::read_write。 | | |
 | Relaxed math | 🔵 | 没有用例设置 MTLMathModeRelaxed。 | | |
 | Cube map texture arrays | ✅ | | | `texture.dimensions-read`、`texture.dimensions-write` |
 | Read/write textures in functions | ✅ | | | `texture.read-write-access`、`blend.raster-order` |
+| Tile shaders | ✅ | | | `tile.threadgroup-memory`、`tile.reduction`、`tile.same-pipeline`、`tile.parallel-encoders`、`tile.draws-in-a-corner`、`tile.metal-4`、`texture.formats-tile-function`、`tile.fragment-resources`、`tile.fragment-barrier`、`tile.fragment-state-isolation`、`tile.fragment-layers-and-msaa`、`tile.fragment-imageblock-and-metal4` |
 | Imageblock sample coverage control | ✅ | | | `tile.samples-and-layers`、`tile.packed-formats` |
 | Post-depth coverage | ✅ | | | `msaa.coverage-behind-the-tests` |
 | Raster order groups | ✅ | | | `blend.raster-order` |
@@ -130,7 +130,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Multiple viewports | ✅ | | | `raster.viewport-array` |
 | Stencil resolve | ✅ | | | `msaa.depth-and-stencil-resolve`、`depth-stencil.resolves-apart` |
 | Nonsquare tile dispatch | ✅ | | | `tile.reduction` |
-| MetalFX frame interpolation | ⚙️ | 系统框架自带着色器，要求 Apple 7 和片元函数形式的瓦片函数。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
+| MetalFX frame interpolation | ⚙️ | 系统框架自带着色器，要求 Apple 7。 | [#67](https://github.com/yzddmr6/TurnipMetal/issues/67) | |
 
 ### Apple 6
 

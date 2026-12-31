@@ -45,4 +45,12 @@ bool step(Device *d, VkCommandBuffer commands, Step step, uint64_t record, Dispa
     return true;
 }
 
+ShaderLink fullscreenVertex(Device *d) {
+    State &s = state(d);
+    std::lock_guard lock(s.stepsMutex);
+    if (!s.fullscreenVertex)
+        s.fullscreenVertex = loadShader(d, {adreno_fullscreen_vs_0, sizeof adreno_fullscreen_vs_0});
+    return link(s.fullscreenVertex);
+}
+
 }  // namespace adreno

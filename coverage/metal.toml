@@ -68,7 +68,7 @@ apple4 = [
   { name = "Cube map texture arrays", status = "tested", cases = ["texture.dimensions-read", "texture.dimensions-write"] },
   { name = "Read/write textures in functions", status = "tested", cases = ["texture.read-write-access", "blend.raster-order"] },
   { name = "Imageblocks", status = "partial", cases = ["tile.imageblock", "tile.explicit-imageblock", "tile.samples-and-layers", "compute.imageblocks"], en = "alias_implicit_imageblock, and an explicit imageblock returned together with depth or stencil.", zh = "alias_implicit_imageblock，以及和深度或模板一起返回的显式 imageblock。", open = 67 },
-  { name = "Tile shaders", status = "partial", cases = ["tile.threadgroup-memory", "tile.reduction", "tile.same-pipeline", "tile.parallel-encoders", "tile.draws-in-a-corner", "tile.metal-4", "texture.formats-tile-function"], en = "A fragment function as the tile function. MetalFX frame interpolation needs it.", zh = "用片元函数作瓦片函数，MetalFX 插帧需要它。", open = 69 },
+  { name = "Tile shaders", status = "tested", cases = ["tile.threadgroup-memory", "tile.reduction", "tile.same-pipeline", "tile.parallel-encoders", "tile.draws-in-a-corner", "tile.metal-4", "texture.formats-tile-function", "tile.fragment-resources", "tile.fragment-barrier", "tile.fragment-state-isolation", "tile.fragment-layers-and-msaa", "tile.fragment-imageblock-and-metal4"] },
   { name = "Imageblock sample coverage control", status = "tested", cases = ["tile.samples-and-layers", "tile.packed-formats"] },
   { name = "Post-depth coverage", status = "tested", cases = ["msaa.coverage-behind-the-tests"] },
   { name = "Quad-scoped permute operations", status = "untested", en = "quad_broadcast and quad_shuffle are not all checked.", zh = "quad_broadcast 和 quad_shuffle 没有全部核对。" },
@@ -87,7 +87,7 @@ apple5 = [
   { name = "Stencil feedback", status = "untested", en = "No case returns [[stencil]] from a fragment function.", zh = "没有用例从片元函数返回 [[stencil]]。" },
   { name = "Stencil resolve", status = "tested", cases = ["msaa.depth-and-stencil-resolve", "depth-stencil.resolves-apart"] },
   { name = "Nonsquare tile dispatch", status = "tested", cases = ["tile.reduction"] },
-  { name = "MetalFX frame interpolation", status = "system", en = "The framework's own shaders. It asks for Apple7 and for a fragment function as the tile function.", zh = "系统框架自带着色器，要求 Apple 7 和片元函数形式的瓦片函数。", open = 67 },
+  { name = "MetalFX frame interpolation", status = "system", en = "The framework's own shaders. It asks for Apple7.", zh = "系统框架自带着色器，要求 Apple 7。", open = 67 },
   { name = "MTLAttributeFormat.floatRGB9E5 and .floatRG11B10", status = "partial", cases = ["vertex.formats", "vertex.shared-exponent"], en = "floatRGB9E5 is refused as a vertex attribute.", zh = "顶点属性不支持 floatRGB9E5。" },
 ]
 

@@ -298,7 +298,7 @@ uint8_t Draws::tenBitColors() const {
 
 // Everything a draw needs besides itself; false when it cannot be drawn.
 bool Draws::prepare(const Topology &topology, bool meshed) {
-    if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
+    if (!_pipeline || _pipeline->_tileDescriptor || (_pipeline->_mesh.pipeline && !meshed)) {
         _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
         return false;
     }
@@ -427,8 +427,43 @@ KernelStage &Draws::tileStage() {
     return *_tileStage;
 }
 
+void Draws::dispatchFragmentTile(MTLSize threads) {
+    const NSUInteger maxThreads = _pipeline.maxTotalThreadsPerThreadgroup;
+    if (threads.depth != 1 || threads.width != _pass.tile().width || threads.height != _pass.tile().height ||
+        threads.width * threads.height > maxThreads)
+        return _recording.fail(@"a fragment tile function of other than one thread per pixel of the tile");
+    KernelStage &stage = tileStage();
+    AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:stage.bound->coded(_pipeline->_fragment.arguments) in:_recording];
+    if (!fitting) return;
+    const VkPipeline wanted = [fitting pipelineForRates:false tenBitColors:tenBitColors()];
+    if (!wanted) return _recording.failWithoutMemoryFor(@"a pipeline");
+
+    shader::PassArguments pass = {};
+    const shader::Arguments &used = fitting->_fragment.arguments;
+    if (used.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
+    if (used.readsTiles && !(pass.tiles = tiles())) return;
+
+    const bool readsShared = used.buffers || used.textures[0] || used.textures[1] || used.threadgroupBuffers || used.readsTiles;
+    const bool writesShared = used.buffers || used.writtenTextures[0] || used.writtenTextures[1] || used.threadgroupBuffers || used.readsTiles;
+    // Before writeArguments so its ordered-fragment barrier check does not fire a second barrier.
+    if (_part.draws && readsShared) barrier(MTLRenderStageFragment, MTLRenderStageFragment, false);
+
+    writeArguments(stage.bound, fitting->_fragment, shader::Stage::Fragment, &pass);
+    _fragment.rewrite();                               // push constant offset 8 now holds the tile record
+    _pipelineChanged = true;                           // next draw must rebind its pipeline and restore any colour map
+    placeColors();
+
+    adreno::drawBehindTiles(_commands, wanted, {_pass.width(), _pass.height(), _pass.layers()});
+    _bound = VK_NULL_HANDLE;
+    if (writesShared) barrier(MTLRenderStageFragment, MTLRenderStageFragment, false);
+
+    _part.drawn = {{0, 0}, {_pass.width(), _pass.height()}};
+    _part.draws = true;
+}
+
 void Draws::dispatchThreadsPerTile(MTLSize threads) {
-    if (!_pipeline || !_pipeline->_tile.pipeline) return _recording.fail(@"dispatchThreadsPerTile: without a tile pipeline");
+    if (!_pipeline || !_pipeline->_tileDescriptor) return _recording.fail(@"dispatchThreadsPerTile: without a tile pipeline");
+    if (!_pipeline->_tile.pipeline) return dispatchFragmentTile(threads);
     const shader::PassArguments arguments = {tiles(), {uint32_t(threads.width), uint32_t(threads.height)}, {}};
     MeshDraw::Run run = {};
     if (!arguments.tiles || !prepare(tileStage(), _pipeline->_tile, threads, &arguments, run)) return;
@@ -444,6 +479,7 @@ void Draws::dispatchThreadsPerTile(MTLSize threads) {
     _part.usedColors |= _pipeline->_usedColors;
     _part.drawn = {{0, 0}, {_pass.width(), _pass.height()}};
     _part.draws = true;
+    _orderedWrites = false;
 }
 
 // ---- commands of an indirect command buffer
@@ -551,7 +587,10 @@ void Draws::barrier(MTLRenderStages after, MTLRenderStages before, bool attachme
         _meshesWait = true;
         _drawsBeforeMeshes |= _part.draws && (attachments || after & ~stagesOfMeshes);
     }
-    // Those are done before the first draw. Tile functions wait for all that is in front of them, and all behind them does for them.
+    // Object and mesh functions are done before the pass. Kernel tile functions wait on their own; fragment tile functions run as fragment
+    // draws, so map tile barriers to fragment within the pass without emitting COMPUTE_SHADER_BIT inside vkCmdBeginRendering.
+    if (after & MTLRenderStageTile) after |= MTLRenderStageFragment;
+    if (before & MTLRenderStageTile) before |= MTLRenderStageFragment;
     after &= ~(stagesOfMeshes | MTLRenderStageTile);
     before &= ~(stagesOfMeshes | MTLRenderStageTile);
     // Draws find their arguments and commands before their vertex functions run.

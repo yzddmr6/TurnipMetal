@@ -83,6 +83,13 @@ static nir_shader *fragment(const nir_shader_compiler_options *options, bool fet
     return b.shader;
 }
 
+// Constant color without varyings, paired with adreno::fullscreenVertex().
+static nir_shader *flat(const nir_shader_compiler_options *options) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "flat");
+    nir_store_var(&b, variable(&b, nir_var_shader_out, "color", FRAG_RESULT_DATA0), nir_imm_vec4(&b, 1, 0.5f, 0.25f, 1), 0xf);
+    return b.shader;
+}
+
 // A blur of 243 samples in one direction, whose offsets do not all fit into registers.
 static nir_shader *blur(const nir_shader_compiler_options *options) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "blur");
@@ -214,6 +221,7 @@ int main(int, char **arguments) {
         {{"fragment0", fragment(options, false, 0.25f)}},
         {{"fragment1", fragment(options, false, 0.5f)}},
         {{"fragment2", fragment(options, false, 0.75f)}},
+        {{"flat", flat(options)}},
         {{"fetch", fragment(options, true, 1.0f)}},
         {{"blur", blur(options)}},
         {{"kernel", kernelShader(options)}},

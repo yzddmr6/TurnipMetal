@@ -275,7 +275,7 @@ Snapintosh 的 [SnapMetal](https://github.com/Snapintosh/SnapMetal) 介于后两
 - 光线追踪：运动模糊、曲线，以及把加速结构写进文件；
 - 间接命令缓冲：网格绘制、渲染命令之间的屏障（调用不起作用，也不报错），以及命令自带的光栅、深度和模板状态；
 - 顶点放大：超过两个视图，或与曲面细分、网格函数同时使用；
-- 瓦片着色器：用片元函数作瓦片函数，与附件共用内存的显式布局 imageblock（`alias_implicit_imageblock`），以及片元函数把显式布局的 imageblock 和深度或模板一起返回。间接命令缓冲里，着色器选定的渲染管线不能用 imageblock 和通道的线程组内存，派发的计算函数不能用显式布局的 imageblock；
+- 瓦片着色器：与附件共用内存的显式布局 imageblock（`alias_implicit_imageblock`），以及片元函数把显式布局的 imageblock 和深度或模板一起返回。间接命令缓冲里，着色器选定的渲染管线不能用 imageblock 和通道的线程组内存，派发的计算函数不能用显式布局的 imageblock；
 - 可变光栅化率只减少着色次数，不减少内存：画面大小不变。一张速率图只有一层；
 - 除一个通道开始和结束的时间戳以外的 GPU 计数器，以及稀疏贴图的访问计数；
 - 只舍入一次的 `fma()`：这块 GPU 的乘加舍入两次，半精度的 `a * b + c` 也是，末位可能和 Apple GPU 不同。

@@ -275,6 +275,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     adreno::Allocation _chosen;                        // with _forCommands
     std::atomic<bool> _known;                          // to shaders, by its ID
     shader::CompiledStage _vertexCode;
+    uint8_t _writtenColors;                            // of a fragment tile pipeline: colour attachments it writes
     std::map<uint32_t, VkPipeline> _forPasses;         // see pipelineForRates:tenBitColors:
     std::mutex _forPassesLock;
 }
@@ -365,13 +366,34 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     _tileDescriptor = [descriptor copy];
     _origin = newOrigin();
     const shader::CompiledStage &compiled = tile->_compiled;
-    NSString *problem = stageProblem(tile->_output, tileKey(descriptor));
+    const bool fragment = descriptor.tileFunction.functionType == MTLFunctionTypeFragment;
+    shader::CompileKey key = tileKey(descriptor);
+    if (fragment) key.codedTextures = compiled.key.codedTextures;
+    NSString *problem = stageProblem(tile->_output, key);
     _usedColors = compiled.readsAttachments | compiled.writesAttachments;
+    _writtenColors = compiled.writesAttachments;
     _imageblockBytes = compiled.imageblockBytes;
     _colorBytes = compiled.colorBytes;
-    if (!problem && (!_tileStage.load(device->_gpu, tile->_output) ||
-                     !(_tile = kernelFunction(device->_gpu, _tileStage, compiled)).pipeline ||
-                     (compiled.drawsAttachments && !(_drawing = [self makeDrawing:compiled.drawsAttachments]))))
+    if (fragment) {
+        const NSUInteger samples = std::max<NSUInteger>(descriptor.rasterSampleCount, 1);
+        for (unsigned i = 0; i < 8 && !problem; i++) {
+            const MTLPixelFormat color = descriptor.colorAttachments[i].pixelFormat;
+            if (!format::takesSamples(format::info(color), samples))
+                problem = [NSString stringWithFormat:@"pixel format %lu does not take %lu samples", color, samples];
+        }
+        _ordered = true;
+        if (!problem && (!_fragmentStage.load(device->_gpu, tile->_output) || !(_pipeline = [self makeFragmentTile:0])))
+            problem = noMemory;
+        if (!problem) _fragment = _fragmentStage.interface();
+    } else if (!problem && (!_tileStage.load(device->_gpu, tile->_output) ||
+                            !(_tile = kernelFunction(device->_gpu, _tileStage, compiled)).pipeline ||
+                            (compiled.drawsAttachments &&
+                             !(_drawing = [self makeDrawingWithVertex:_tileStage.link(1)
+                                                             fragment:_tileStage.link(2)
+                                                               colors:compiled.drawsAttachments
+                                                              written:compiled.drawsAttachments
+                                                              ordered:(compiled.drawsAttachments & (compiled.drawsAttachments - 1)) != 0
+                                                         tenBitColors:0]))))
         problem = noMemory;
     if (!problem) return self;
     if (error) *error = problem;
@@ -379,8 +401,12 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
 }
 
 // Null without memory for it.
-- (VkPipeline)makeDrawing:(uint8_t)attachments __attribute__((objc_direct)) {
-    const adreno::ShaderLink vertex = _tileStage.link(1), fragment = _tileStage.link(2);
+- (VkPipeline)makeDrawingWithVertex:(adreno::ShaderLink)vertex
+                           fragment:(adreno::ShaderLink)fragment
+                             colors:(uint8_t)colors
+                            written:(uint8_t)written
+                            ordered:(bool)ordered
+                       tenBitColors:(uint8_t)tenBitColors __attribute__((objc_direct)) {
     const VkPipelineShaderStageCreateInfo stages[] = {stageInfo(vertex, VK_SHADER_STAGE_VERTEX_BIT), stageInfo(fragment, VK_SHADER_STAGE_FRAGMENT_BIT)};
     const VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     const VkPipelineInputAssemblyStateCreateInfo assembly = {
@@ -412,17 +438,17 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     const VkPipelineDepthStencilStateCreateInfo depthStencil = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend[8] = {};
     VkFormat formats[8] = {};
-    forEachBit(attachments, [&](unsigned i) {
-        blend[i].colorWriteMask = 15;
-        formats[i] = format::info(_tileDescriptor.colorAttachments[i].pixelFormat).format;
+    forEachBit(colors, [&](unsigned i) {
+        if (written >> i & 1) blend[i].colorWriteMask = 15;
+        formats[i] = tenBitColors >> i & 1 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                                           : format::info(_tileDescriptor.colorAttachments[i].pixelFormat).format;
     });
     const VkPipelineColorBlendStateCreateInfo blendInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         // Beside a colour that the function wrote, the others are read to stay.
-        .flags = attachments & (attachments - 1)
-                     ? VkPipelineColorBlendStateCreateFlags(VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)
-                     : 0,
-        .attachmentCount = uint32_t(std::bit_width(attachments)),
+        .flags = ordered ? VkPipelineColorBlendStateCreateFlags(VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)
+                         : 0,
+        .attachmentCount = uint32_t(std::bit_width(colors)),
         .pAttachments = blend,
     };
     const VkPipelineRenderingCreateInfo rendering = {
@@ -449,6 +475,16 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     VkPipeline pipeline = VK_NULL_HANDLE;
     vkCreateGraphicsPipelines(_device->_gpu->handle, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
     return pipeline;
+}
+
+- (VkPipeline)makeFragmentTile:(uint8_t)tenBitColors __attribute__((objc_direct)) {
+    const adreno::ShaderLink vertex = adreno::fullscreenVertex(_device->_gpu);
+    if (!vertex.shader) return VK_NULL_HANDLE;
+    uint8_t colors = 0;
+    for (unsigned i = 0; i < 8; i++)
+        if (_tileDescriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid) colors |= 1u << i;
+    return [self makeDrawingWithVertex:vertex fragment:_fragmentStage.link(0) colors:colors written:_writtenColors & colors ordered:true
+                          tenBitColors:tenBitColors];
 }
 
 - (NSString *)refusalForCommands {
@@ -649,7 +685,9 @@ uint32_t disputedStrides(AdrenoDevice *device) {
     {
         std::lock_guard lock(_forPassesLock);
         VkPipeline &known = _forPasses[uint32_t(rated) << 8 | tenBitColors];
-        if (!known) known = [self makePipelineWithVertex:_vertexCode rated:rated tenBitColors:tenBitColors];
+        if (!known)
+            known = _tileDescriptor ? [self makeFragmentTile:tenBitColors]
+                                    : [self makePipelineWithVertex:_vertexCode rated:rated tenBitColors:tenBitColors];
         made = known;
     }
     return made || !rated ? made : [self pipelineForRates:false tenBitColors:tenBitColors];
@@ -666,13 +704,20 @@ uint32_t disputedStrides(AdrenoDevice *device) {
 - (AdrenoRenderPipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording {
     if (codedTextures == _fragment.arguments.codedTextures) return self;
     return findVariant(_coded, codedTextures, codedTextures, uncoded, recording, [&](NSError **error) {
-        AdrenoRenderPipeline *made = (id)[self->_device newRenderPipelineStateWithDescriptor:self->_descriptor options:MTLPipelineOptionNone reflection:nil error:error];
+        AdrenoRenderPipeline *made =
+            self->_tileDescriptor
+                ? (id)[self->_device newRenderPipelineStateWithTileDescriptor:self->_tileDescriptor options:MTLPipelineOptionNone reflection:nil
+                                                                        error:error]
+                : (id)[self->_device newRenderPipelineStateWithDescriptor:self->_descriptor options:MTLPipelineOptionNone reflection:nil
+                                                                    error:error];
         return made && made->_fragment.arguments.codedTextures == codedTextures ? made : nil;
     });
 }
 
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return _tileDescriptor.maxTotalThreadsPerThreadgroup ?: _tile.mostThreads; }
-- (MTLSize)requiredThreadsPerTileThreadgroup { return _tile.requiredThreads; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return _tileDescriptor ? (_tileDescriptor.maxTotalThreadsPerThreadgroup ?: _tile.mostThreads ?: shader::mostThreads) : 0;
+}
+- (MTLSize)requiredThreadsPerTileThreadgroup { return _tile.pipeline ? _tile.requiredThreads : _tileDescriptor.requiredThreadsPerThreadgroup; }
 - (NSUInteger)imageblockSampleLength {
     NSUInteger bytes = _imageblockBytes;
     for (unsigned i = 0; i < 8; i++)

@@ -150,6 +150,7 @@ struct State : Device {
     Jobs jobs;
     std::mutex stepsMutex;                             // for the builders too
     VkPipeline steps[size_t(Step::Count)] = {};        // made when they are first used
+    ShaderCode *fullscreenVertex = nullptr;            // for fragment-based tile pipelines
 };
 
 // A buffer that lies wherever it is wanted, for as long as a call takes.

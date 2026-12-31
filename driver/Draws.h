@@ -90,6 +90,7 @@ private:
     void expectPipelines(AdrenoIndirectCommands *commands);
     AdrenoRenderPipeline *_Nullable anyPipelineOf(AdrenoIndirectCommands *commands);
     uint64_t tiles();                                  // the address of the shader::Tiles for the pipeline's functions, or zero if they cannot run
+    void dispatchFragmentTile(MTLSize threads);
 
     Recording &_recording;
     RenderPass &_pass;

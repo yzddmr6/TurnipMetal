@@ -1820,6 +1820,86 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
     destroy(target);
 }
 
+// The builtin fullscreen vertex shader is cached once, pairs with a 0-varying fragment shader on a static-state pipeline, and covers every
+// layer via drawBehindTiles without vertex inputs, visibility counting, or clobbering dynamic state.
+static void fullscreenVertexCoversThePass(Queue *queue) {
+    const ShaderLink first = fullscreenVertex(device), second = fullscreenVertex(device);
+    CHECK(first.shader && first.shader == second.shader);
+
+    const std::vector<uint8_t> fragmentBytes = code("flat");
+    ShaderCode *fragmentCode = loadShader(device, fragmentBytes);
+    CHECK(fragmentCode);
+    const ShaderLink fragment = link(fragmentCode);
+    const VkPipelineShaderStageCreateInfo stages[] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &first, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &fragment, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main"},
+    };
+    const VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                             .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkRect2D all = {.extent = {16384, 16384}};
+    const VkPipelineViewportStateCreateInfo viewport = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1, .pScissors = &all};
+    const VkPipelineRasterizationStateCreateInfo raster = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
+    const VkPipelineMultisampleStateCreateInfo multisample = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                              .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkPipelineColorBlendAttachmentState attachment = {.colorWriteMask = 0xf};
+    const VkPipelineColorBlendStateCreateInfo blend = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                                       .attachmentCount = 1, .pAttachments = &attachment};
+    const VkPipelineDepthStencilStateCreateInfo depth = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    const VkDynamicState state = VK_DYNAMIC_STATE_VIEWPORT;
+    const VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                                      .dynamicStateCount = 1, .pDynamicStates = &state};
+    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    const VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1,
+                                                     .pColorAttachmentFormats = &format};
+    const VkGraphicsPipelineCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering, .flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+        .stageCount = 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
+        .pRasterizationState = &raster, .pMultisampleState = &multisample, .pDepthStencilState = &depth, .pColorBlendState = &blend,
+        .pDynamicState = &dynamic, .layout = device->layout};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    CHECK(vkCreateGraphicsPipelines(device->handle, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS);
+    freeShader(device, fragmentCode);
+
+    constexpr VkExtent2D size = {256, 128};
+    constexpr uint32_t layers = 2;
+    const Picture target = picture(size.width, size.height, format, false, VK_SAMPLE_COUNT_1_BIT, nullptr, layers);
+    const VkCommandBufferInheritanceRenderingInfo inherited = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &format,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkCommandBufferInheritanceInfo inheritance = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &inherited};
+    for (const uint64_t mode : {tileMemory, noTileMemory}) {
+        tu_env.debug = mode;
+        VkCommandBuffer child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance), buffer = commands();
+        const uint32_t nowhere = VK_ATTACHMENT_UNUSED;
+        const VkRenderingAttachmentLocationInfo locations = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO, .colorAttachmentCount = 1, .pColorAttachmentLocations = &nowhere};
+        vkCmdSetRenderingAttachmentLocations(child, &locations);
+        drawBehindTiles(child, pipeline, {size.width, size.height, layers});
+        CHECK(tu_cmd_buffer_from_handle(child)->vk.dynamic_graphics_state.cal.color_map[0] == MESA_VK_ATTACHMENT_UNUSED);
+        CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
+        beginPass(buffer, target, {{0, 0}, size}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+        vkCmdExecuteCommands(buffer, 1, &child);
+        vkCmdEndRendering(buffer);
+        CHECK(run(queue, buffer));
+        const std::vector<DrawSeen> seen = drawsOf(fake::jobs.back(), mode == tileMemory ? CP_SET_DRAW_STATE__0_GMEM : CP_SET_DRAW_STATE__0_SYSMEM);
+        CHECK(!seen.empty());
+        for (const DrawSeen &one : seen) {
+            CHECK((one.packet[0] & CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__MASK) == CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX));
+            CHECK(one.packet[1] == layers && one.packet[2] == 3);
+            const auto counter = one.registers.find(REG_A6XX_RB_SAMPLE_COUNTER_CNTL);
+            CHECK(counter != one.registers.end() && (counter->second & A6XX_RB_SAMPLE_COUNTER_CNTL_DISABLE));
+            CHECK(!one.registers.contains(REG_A6XX_VFD_VERTEX_BUFFER_BASE(0)));
+        }
+        recycle(device, buffer);
+        recycle(device, child);
+    }
+    tu_env.debug = 0;
+    vkDestroyPipeline(device->handle, pipeline, nullptr);
+    destroy(target);
+}
+
 static void theDispatchSetsTheThreadgroup(Queue *queue) {
     VkPipeline pipeline = compute("anysize");
     auto last = [](const Launch &l) { return l.registers.at(REG_A7XX_SP_CS_NDRANGE_7); };
@@ -2361,6 +2441,7 @@ int main(int, char **arguments) {
     memorylessStencilTakesNoMemory(queue);
     aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue);
     aTileFunctionRunsForEveryTile(queue);
+    fullscreenVertexCoversThePass(queue);
     theDispatchSetsTheThreadgroup(queue);
     theShaderSeesTheThreadgroup(queue);
     dispatchesFromMemoryAreLikeOthers(queue);

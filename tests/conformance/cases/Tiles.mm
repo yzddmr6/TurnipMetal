@@ -771,3 +771,462 @@ CASE("tile.metal-4") {
     commit(both);
     expectPixels(image, @"twice", ^Color(int, int) { return {5, 5, 5, 5}; });
 }
+
+namespace {
+
+void fragmentResources() {
+    id<MTLLibrary> functions = library(@R"metal(
+fragment float4 copy_tile(float4 pos [[position]], texture2d<float> src [[texture(0)]], sampler samp [[sampler(0)]],
+                          constant float4 &scale [[buffer(0)]], constant float4 &bias [[buffer(1)]]) {
+    float2 uv = pos.xy / float2(src.get_width(), src.get_height());
+    return src.sample(samp, uv) * scale + bias;
+}
+fragment float4 check_pos(float4 pos [[position]]) {
+    return float4(pos.x, pos.y, pos.z, pos.w);
+}
+)metal");
+    MTLSamplerDescriptor *samplerDesc = [MTLSamplerDescriptor new];
+    samplerDesc.minFilter = samplerDesc.magFilter = MTLSamplerMinMagFilterNearest;
+    samplerDesc.sAddressMode = samplerDesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> nearest = [device newSamplerStateWithDescriptor:samplerDesc];
+    require(nearest, @"no sampler");
+
+    const NSUInteger w = 96, h = 64;
+    std::vector<Color> input(w * h);
+    for (NSUInteger y = 0; y < h; y++)
+        for (NSUInteger x = 0; x < w; x++) input[y * w + x] = {float(x) / w, float(y) / h, 0.25f, 1.f};
+    id<MTLTexture> source = target(w, h);
+    fill(source, input.data(), 16);
+    const Color scale = {0.5f, 0.5f, 1.0f, 1.0f}, bias = {0.1f, 0.2f, 0.0f, 0.0f};
+    id<MTLBuffer> scaleBuffer = buffer(std::vector<Color>{scale});
+
+    // Verify [[position]] origin_upper_left orientation (y increases downward from 0.5 to h - 0.5).
+    id<MTLRenderPipelineState> posState = tilePipeline(functions, @"check_pos", {MTLPixelFormatRGBA32Float});
+    id<MTLTexture> posDest = target(w, h);
+    render(passTo(posDest), ^(id<MTLRenderCommandEncoder> encoder) { dispatchTiles(encoder, posState); });
+    expectPixels(posDest, @"position", ^Color(int x, int y) { return {x + 0.5f, y + 0.5f, 0.f, 1.f}; }, 1e-4f);
+
+    for (MTLPixelFormat format : {MTLPixelFormatRGBA32Float, MTLPixelFormatBGRA8Unorm_sRGB}) {
+        id<MTLRenderPipelineState> state = tilePipeline(functions, @"copy_tile", {format});
+        expect(state.maxTotalThreadsPerThreadgroup > 0, @"fragment tile maxTotalThreadsPerThreadgroup is 0");
+        id<MTLTexture> dest = target(w, h, format);
+        render(passTo(dest), ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setTileBuffer:scaleBuffer offset:0 atIndex:0];
+            [encoder setTileBytes:&bias length:sizeof bias atIndex:1];
+            [encoder setTileTexture:source atIndex:0];
+            [encoder setTileSamplerState:nearest atIndex:0];
+            dispatchTiles(encoder, state);
+        });
+        expectPixels(dest, format == MTLPixelFormatBGRA8Unorm_sRGB ? @"sRGB" : @"RGBA32Float", ^Color(int x, int y) {
+            return {float(x) / w * scale[0] + bias[0], float(y) / h * scale[1] + bias[1], 0.25f * scale[2] + bias[2], 1.f};
+        }, format == MTLPixelFormatBGRA8Unorm_sRGB ? 0.01f : 1e-5f);
+    }
+}
+
+void fragmentBarrier() {
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+struct Both {
+    float4 first [[color(0)]];
+    float4 second [[color(1)]];
+};
+struct Pixel {
+    float4 first [[color(0)]];
+    float4 second [[color(1)]];
+};
+struct IndirectArgs {
+    device float *out;
+};
+fragment Both seed(float4 pos [[position]]) {
+    return {float4(floor(pos.xy), 1, 2), float4(7, 8, 9, 10)};
+}
+fragment float4 transform(float4 prev [[color(0)]], constant float2 &params [[buffer(0)]]) {
+    return float4(prev.xy * params.x + params.y, prev.z + 3, prev.w);
+}
+kernel void bump(imageblock<Pixel, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]]) {
+    Pixel p = block.read(at);
+    p.first.w += 5;
+    block.write(p, at);
+}
+fragment float4 add_one() { return float4(0, 0, 1, 0); }
+fragment void write_indirect(float4 pos [[position]], constant IndirectArgs &args [[buffer(0)]]) {
+    const uint idx = uint(pos.y) * 64 + uint(pos.x);
+    args.out[idx] = float(idx + 1);
+}
+fragment float4 read_indirect(float4 pos [[position]], constant float *in [[buffer(0)]]) {
+    return float4(in[uint(pos.y) * 64 + uint(pos.x)], 0, 0, 1);
+}
+)metal"]);
+    const std::vector<MTLPixelFormat> formats{MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Float};
+    id<MTLRenderPipelineState> seeds = drawing(functions, @"seed", formats);
+    id<MTLRenderPipelineState> transforms = tilePipeline(functions, @"transform", formats);
+    id<MTLRenderPipelineState> bumps = tilePipeline(functions, @"bump", formats);
+    id<MTLRenderPipelineState> adds = drawing(functions, @"add_one", formats, true);
+    id<MTLTexture> c0 = target(width, height), c1 = target(width, height);
+    MTLRenderPassDescriptor *pass = passTo(c0);
+    pass.colorAttachments[1].texture = c1;
+    pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        draw(encoder, seeds);
+        const float params[] = {2.f, 0.5f};
+        [encoder setTileBytes:params length:sizeof params atIndex:0];
+        dispatchTiles(encoder, transforms);
+        dispatchTiles(encoder, bumps);
+        [encoder setScissorRect:{50, 40, 200, 120}];
+        draw(encoder, adds);
+    });
+    expectPixels(c0, @"draw -> fragment tile -> kernel tile -> blend", ^Color(int x, int y) {
+        const bool inScissor = x >= 50 && x < 250 && y >= 40 && y < 160;
+        return {x * 2.f + 0.5f, y * 2.f + 0.5f, inScissor ? 5.f : 4.f, 7.f};
+    });
+    expectPixels(c1, @"unwritten attachment kept", ^Color(int, int) { return {7, 8, 9, 10}; });
+
+    // Indirect write through a read-only argument buffer in a fragment tile, read back at the same pixel by a subsequent fragment draw.
+    id<MTLRenderPipelineState> writesIndirect = tilePipeline(functions, @"write_indirect", {MTLPixelFormatRGBA32Float});
+    id<MTLRenderPipelineState> readsIndirect = drawing(functions, @"read_indirect", {MTLPixelFormatRGBA32Float});
+    id<MTLBuffer> shared = buffer(64 * 64 * sizeof(float));
+    const uint64_t address = shared.gpuAddress;
+    id<MTLBuffer> argsBuf = buffer(std::vector<uint64_t>{address});
+    id<MTLTexture> indirectDest = target(64, 64);
+    render(passTo(indirectDest), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder useResource:shared usage:MTLResourceUsageWrite stages:MTLRenderStageTile];
+        [encoder setTileBuffer:argsBuf offset:0 atIndex:0];
+        dispatchTiles(encoder, writesIndirect);
+        [encoder setFragmentBuffer:shared offset:0 atIndex:0];
+        draw(encoder, readsIndirect);
+    });
+    expectPixels(indirectDest, @"indirect buffer write -> fragment read", ^Color(int x, int y) { return {float(y * 64 + x + 1), 0, 0, 1}; });
+}
+
+PARTNER(fragmentResourcesAgain) {
+    fragmentResources();
+    channel.send(1);
+}
+PARTNER(fragmentBarrierAgain) {
+    fragmentBarrier();
+    channel.send(1);
+}
+
+}  // namespace
+
+CASE("tile.fragment-resources", 60) {
+    fragmentResources();
+    again("fragmentResourcesAgain");
+}
+
+CASE("tile.fragment-barrier", 60) {
+    fragmentBarrier();
+    again("fragmentBarrierAgain");
+}
+
+CASE("tile.fragment-state-isolation") {
+    // Non-default viewport, scissor, cull, fill, depth-stencil, depth bias, depth bounds, visibility query, color attachment map, and
+    // fragment bindings must survive a fragment tile dispatch untouched, while the tile covers the full target and is uncounted.
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+vertex float4 tri(uint id [[vertex_id]], constant float4 *verts [[buffer(0)]]) { return verts[id]; }
+fragment float4 paint(constant float4 &tint [[buffer(0)]], texture2d<float> tex [[texture(0)]]) {
+    return tint + tex.read(uint2(0, 0));
+}
+fragment float4 tile_tint(float4 prev [[color(0)]], constant float4 &add [[buffer(0)]], texture2d<float> tex [[texture(0)]]) {
+    return prev + add + tex.read(uint2(0, 0));
+}
+struct TwoColors {
+    float4 a [[color(0)]];
+    float4 b [[color(1)]];
+};
+fragment TwoColors paint_two(constant float4 &c [[buffer(0)]]) { return {c, c * 2}; }
+fragment float4 bump_c0(float4 prev [[color(0)]]) { return prev + float4(0, 0, 0, 10); }
+)metal"]);
+    MTLRenderPipelineDescriptor *drawDesc = [MTLRenderPipelineDescriptor new];
+    drawDesc.vertexFunction = function(functions, @"tri");
+    drawDesc.fragmentFunction = function(functions, @"paint");
+    drawDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    drawDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> drawState = pipeline(drawDesc);
+    id<MTLRenderPipelineState> tileState = tilePipeline(functions, @"tile_tint", {MTLPixelFormatRGBA32Float});
+
+    const NSUInteger w = 64, h = 64;
+    id<MTLTexture> image = target(w, h), depthTex = target(w, h, MTLPixelFormatDepth32Float);
+    id<MTLTexture> fragTex = target(1, 1), tileTex = target(1, 1);
+    const Color fragTexVal = {10, 0, 0, 0}, tileTexVal = {0, 100, 0, 0};
+    fill(fragTex, &fragTexVal, 16);
+    fill(tileTex, &tileTexVal, 16);
+    id<MTLBuffer> fragBuf = buffer(std::vector<Color>{{1, 2, 3, 1}}), tileBuf = buffer(std::vector<Color>{{0, 0, 50, 0}});
+    const std::vector<Color> midFront = {{-1, -1, 0.5f, 1}, {-1, 3, 0.5f, 1}, {3, -1, 0.5f, 1}};
+    const std::vector<Color> farFront = {{-1, -1, 0.6f, 1}, {-1, 3, 0.6f, 1}, {3, -1, 0.6f, 1}};
+    const std::vector<Color> nearBack = {{-1, -1, 0.25f, 1}, {3, -1, 0.25f, 1}, {-1, 3, 0.25f, 1}};
+    const std::vector<Color> rightLow = {{0.5f, -1, 0.15f, 1}, {0.5f, 1, 0.15f, 1}, {1, -1, 0.15f, 1}, {1, 1, 0.15f, 1}};
+    const std::vector<Color> rightCloser = {{0.5f, -1, 0.05f, 1}, {0.5f, 1, 0.05f, 1}, {1, -1, 0.05f, 1}, {1, 1, 0.05f, 1}};
+    const std::vector<Color> leftNear = {{-1, -1, 0.25f, 1}, {-1, 1, 0.25f, 1}, {0, -1, 0.25f, 1}, {0, 1, 0.25f, 1}};
+    id<MTLBuffer> vMidFront = buffer(midFront), vFarFront = buffer(farFront), vNearBack = buffer(nearBack),
+                  vRightLow = buffer(rightLow), vRightCloser = buffer(rightCloser), vLeftNear = buffer(leftNear);
+    id<MTLBuffer> visibility = buffer(16);
+
+    MTLRenderPassDescriptor *pass = withDepth(passTo(image), depthTex, 0.55);
+    pass.visibilityResultBuffer = visibility;
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setViewport:{8, 8, 40, 48, 0, 1}];
+        [encoder setScissorRect:{16, 16, 32, 32}];
+        [encoder setFrontFacingWinding:MTLWindingClockwise];
+        [encoder setCullMode:MTLCullModeBack];
+        [encoder setDepthStencilState:depthTest(MTLCompareFunctionLess, true)];
+        [encoder setDepthBias:4096.f slopeScale:0 clamp:0];
+        [encoder setFragmentBuffer:fragBuf offset:0 atIndex:0];
+        [encoder setFragmentTexture:fragTex atIndex:0];
+        [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+
+        [encoder setRenderPipelineState:drawState];
+        [encoder setVertexBuffer:vMidFront offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder setVertexBuffer:vRightLow offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+        [encoder setDepthTestMinBound:0.4f maxBound:0.6f];
+
+        [encoder setTileBuffer:tileBuf offset:0 atIndex:0];
+        [encoder setTileTexture:tileTex atIndex:0];
+        dispatchTiles(encoder, tileState);
+
+        [encoder setRenderPipelineState:drawState];
+        [encoder setVertexBuffer:vNearBack offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder setVertexBuffer:vFarFront offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder setVertexBuffer:vMidFront offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder setVertexBuffer:vRightCloser offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder setVertexBuffer:vLeftNear offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    });
+    expectPixels(image, @"isolated state", ^Color(int x, int y) {
+        const bool inScissor = x >= 16 && x < 48 && y >= 16 && y < 48;
+        if (!inScissor) return {0, 100, 50, 0};
+        return x < 28 ? Color{11, 2, 3, 1} : Color{11, 102, 53, 1};
+    });
+    const uint64_t visible = contents<uint64_t>(visibility)[0];
+    expect(visible == 1728, @"occlusion count across fragment tile is %llu, not 1728", visible);
+
+    // Fill mode isolation: dispatch under MTLTriangleFillModeLines must still fill the full 64x64 target and restore Lines afterwards.
+    id<MTLTexture> wireImage = target(w, h);
+    const std::vector<Color> wireTri = {{-0.859375f, 0.859375f, 0, 1}, {0.828125f, 0.859375f, 0, 1}, {-0.859375f, -0.828125f, 0, 1}};
+    id<MTLBuffer> vWire = buffer(wireTri);
+    render(withDepth(passTo(wireImage), depthTex, 1.0), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setTriangleFillMode:MTLTriangleFillModeLines];
+        [encoder setFragmentBuffer:fragBuf offset:0 atIndex:0];
+        [encoder setFragmentTexture:fragTex atIndex:0];
+        [encoder setTileBuffer:tileBuf offset:0 atIndex:0];
+        [encoder setTileTexture:tileTex atIndex:0];
+        dispatchTiles(encoder, tileState);
+
+        [encoder setRenderPipelineState:drawState];
+        [encoder setVertexBuffer:vWire offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    const std::vector<Color> wire = read<Color>(wireImage);
+    const Color tileColor = {0, 100, 50, 0}, edgeColor = {11, 2, 3, 1};
+    for (int i = 8; i <= 52; i++) {
+        expect(wire[size_t(4 * w + i)] == edgeColor, @"wire top edge missing at x %d", i);
+        expect(wire[size_t(i * w + 4)] == edgeColor, @"wire left edge missing at y %d", i);
+    }
+    expect(wire[20 * w + 20] == tileColor, @"wire interior was filled or tile skipped interior");
+    expect(wire[50 * w + 50] == tileColor, @"tile did not fill outside wireframe");
+
+    // Non-identity color attachment map: fragment tile must see identity physical attachments, and the draw after must restore the map.
+    MTL4RenderPipelineDescriptor *mappedDesc = render4(functions, MTLPixelFormatInvalid);
+    mappedDesc.fragmentFunctionDescriptor = named(functions, @"paint_two");
+    mappedDesc.colorAttachments[0].pixelFormat = mappedDesc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA32Float;
+    mappedDesc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+    id<MTLRenderPipelineState> mappedDraw = made(mappedDesc);
+    id<MTLRenderPipelineState> tileC0 = tilePipeline(functions, @"bump_c0", {MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Float});
+    id<MTLTexture> phys0 = target(w, h), phys1 = target(w, h);
+    MTLRenderPassDescriptor *mapPass = passTo(phys0);
+    mapPass.colorAttachments[1].texture = phys1;
+    mapPass.colorAttachments[1].loadAction = MTLLoadActionClear;
+    mapPass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    mapPass.supportColorAttachmentMapping = YES;
+    render(mapPass, ^(id<MTLRenderCommandEncoder> encoder) {
+        MTLLogicalToPhysicalColorAttachmentMap *swapped = [MTLLogicalToPhysicalColorAttachmentMap new];
+        [swapped setPhysicalIndex:1 forLogicalIndex:0];
+        [swapped setPhysicalIndex:0 forLogicalIndex:1];
+        [encoder setColorAttachmentMap:swapped];
+        const Color first = {1, 2, 3, 4}, second = {5, 6, 7, 8};
+        [encoder setFragmentBytes:&first length:sizeof first atIndex:0];
+        draw(encoder, mappedDraw);
+        dispatchTiles(encoder, tileC0);
+        [encoder setScissorRect:{0, 0, w / 2, h}];
+        [encoder setFragmentBytes:&second length:sizeof second atIndex:0];
+        draw(encoder, mappedDraw);
+    });
+    expectPixels(phys0, @"mapped physical 0", ^Color(int x, int) {
+        return x < int(w / 2) ? Color{10, 12, 14, 16} : Color{2, 4, 6, 18};
+    });
+    expectPixels(phys1, @"mapped physical 1", ^Color(int x, int) {
+        return x < int(w / 2) ? Color{5, 6, 7, 8} : Color{1, 2, 3, 4};
+    });
+}
+
+CASE("tile.fragment-layers-and-msaa") {
+    // Fragment tile across multiple render target layers (via [[render_target_array_index]]) and natively on 4x MSAA + 16-bit packed formats.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Layered {
+    float4 pos [[position]];
+    uint layer [[render_target_array_index]];
+};
+vertex Layered v_layered(uint id [[vertex_id]], uint iid [[instance_id]]) { return {cover(id), iid}; }
+fragment float4 seed_layer(Layered in [[stage_in]]) { return float4(floor(in.pos.xy), float(in.layer), 1); }
+fragment float4 tile_layer(float4 prev [[color(0)]], float4 pos [[position]], uint layer [[render_target_array_index]]) {
+    return float4(prev.x + 1, prev.y + 2, float(layer) * 10 + prev.z, float(uint(pos.y) & 1));
+}
+vertex float4 v_full(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 seed_msaa(uint sid [[sample_id]]) { return float4(float(sid) / 4.f, 0.25f, 0.5f, 1.f); }
+fragment float4 tile_msaa(float4 prev [[color(0)]], uint sid [[sample_id]]) {
+    return float4(prev.x + 0.125f, float(sid) / 4.f, prev.z, 1.f);
+}
+kernel void read_msaa(texture2d_ms<float> src [[texture(0)]], device float4 *out [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    const uint w = src.get_width();
+    for (uint s = 0; s < 4; s++) out[(at.y * w + at.x) * 4 + s] = src.read(at, s);
+}
+)metal");
+    constexpr NSUInteger lw = 64, lh = 48, layers = 3;
+    MTLRenderPipelineDescriptor *layerDesc = [MTLRenderPipelineDescriptor new];
+    layerDesc.vertexFunction = function(functions, @"v_layered");
+    layerDesc.fragmentFunction = function(functions, @"seed_layer");
+    layerDesc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    layerDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    id<MTLRenderPipelineState> seedLayer = pipeline(layerDesc);
+    id<MTLRenderPipelineState> tileLayer = tilePipeline(functions, @"tile_layer", {MTLPixelFormatRGBA32Float});
+
+    MTLTextureDescriptor *arrayDesc = textureDescriptor(MTLPixelFormatRGBA32Float, lw, lh);
+    arrayDesc.textureType = MTLTextureType2DArray;
+    arrayDesc.arrayLength = layers;
+    id<MTLTexture> layeredTex = texture(arrayDesc);
+    MTLRenderPassDescriptor *layerPass = passTo(layeredTex);
+    layerPass.renderTargetArrayLength = layers;
+    render(layerPass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:seedLayer];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+        dispatchTiles(encoder, tileLayer);
+    });
+    for (NSUInteger l = 0; l < layers; l++) {
+        id<MTLTexture> slice = [layeredTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Float textureType:MTLTextureType2D
+                                                                  levels:NSMakeRange(0, 1) slices:NSMakeRange(l, 1)];
+        expectPixels(slice, [NSString stringWithFormat:@"layer %lu", l], ^Color(int x, int y) {
+            return {float(x + 1), float(y + 2), float(l * 11), float(y & 1)};
+        });
+    }
+
+    // 4x MSAA + 16-bit packed format (B5G6R5Unorm).
+    if ([device supportsTextureSampleCount:4]) {
+        constexpr NSUInteger mw = 32, mh = 32;
+        MTLRenderPipelineDescriptor *msaaDesc = [MTLRenderPipelineDescriptor new];
+        msaaDesc.vertexFunction = function(functions, @"v_full");
+        msaaDesc.fragmentFunction = function(functions, @"seed_msaa");
+        msaaDesc.rasterSampleCount = 4;
+        msaaDesc.colorAttachments[0].pixelFormat = MTLPixelFormatB5G6R5Unorm;
+        id<MTLRenderPipelineState> seedMsaa = pipeline(msaaDesc);
+        id<MTLRenderPipelineState> tileMsaa = tilePipeline(functions, @"tile_msaa", {MTLPixelFormatB5G6R5Unorm}, true, 4);
+
+        MTLTextureDescriptor *msDesc = textureDescriptor(MTLPixelFormatB5G6R5Unorm, mw, mh);
+        msDesc.textureType = MTLTextureType2DMultisample;
+        msDesc.sampleCount = 4;
+        id<MTLTexture> msTex = texture(msDesc);
+        render(passTo(msTex), ^(id<MTLRenderCommandEncoder> encoder) {
+            draw(encoder, seedMsaa);
+            dispatchTiles(encoder, tileMsaa);
+        });
+        id<MTLBuffer> out = buffer(mw * mh * 4 * sizeof(Color));
+        dispatch(kernel(functions, @"read_msaa"), MTLSizeMake(mw, mh, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setTexture:msTex atIndex:0];
+            [encoder setBuffer:out offset:0 atIndex:0];
+        });
+        const Color *got = contents<Color>(out);
+        for (NSUInteger i = 0; i < mw * mh; i++)
+            for (NSUInteger s = 0; s < 4; s++) {
+                const Color expected = {float(s) / 4.f + 0.125f, float(s) / 4.f, 0.5f, 1.f};
+                for (int c = 0; c < 3; c++)
+                    expect(std::abs(got[i * 4 + s][c] - expected[c]) <= 0.04f, @"msaa B5G6R5 sample %lu chan %d: %f != %f", s, c,
+                           got[i * 4 + s][c], expected[c]);
+            }
+    }
+}
+
+CASE("tile.fragment-imageblock-and-metal4") {
+    // Fragment tile with explicit imageblock_data + tile threadgroup memory (including fragment tile write -> non-ordered fragment read),
+    // and Metal 4 suspending/resuming render encoders.
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+struct Payload {
+    half4 color [[raster_order_group(0)]];
+    uint tag [[raster_order_group(0)]];
+};
+struct Stored { Payload p [[imageblock_data(Payload)]]; };
+fragment Stored write_ib(float4 pos [[position]]) {
+    return {{half4(floor(pos.x), floor(pos.y), 1, 1), 7u}};
+}
+fragment float4 resolve_ib(Payload in [[imageblock_data(Payload)]], threadgroup uint *tg [[threadgroup(0)]],
+                           constant float &bonus [[buffer(0)]]) {
+    if (uint(in.color.x) % 16 == 0 && uint(in.color.y) % 16 == 0) tg[1] = 29u;
+    return float4(float(in.color.x), float(in.color.y), float(in.tag + tg[0]), bonus);
+}
+fragment float4 read_tg(const threadgroup uint *tg [[threadgroup(0)]]) {
+    return float4(0, 0, 0, float(tg[1]));
+}
+kernel void fill_tg(threadgroup uint *tg [[threadgroup(0)]], uint index [[thread_index_in_threadgroup]]) {
+    if (!index) tg[0] = 13u;
+}
+fragment float4 f_tile4(float4 prev [[color(0)]], constant float2 &step [[buffer(0)]]) {
+    return prev * step.x + step.y;
+}
+fragment float4 f() { return float4(1); }
+)metal"]);
+    id<MTLRenderPipelineState> writes = drawing(functions, @"write_ib", {MTLPixelFormatRGBA32Float});
+    id<MTLRenderPipelineState> fills = tilePipeline(functions, @"fill_tg", {MTLPixelFormatRGBA32Float});
+    id<MTLRenderPipelineState> resolves = tilePipeline(functions, @"resolve_ib", {MTLPixelFormatRGBA32Float});
+    id<MTLRenderPipelineState> addsTg = drawing(functions, @"read_tg", {MTLPixelFormatRGBA32Float}, true);
+    id<MTLTexture> image = target(64, 64);
+    MTLRenderPassDescriptor *pass = passTo(image);
+    pass.tileWidth = pass.tileHeight = 16;
+    pass.threadgroupMemoryLength = 16;
+    pass.imageblockSampleLength = std::max(writes.imageblockSampleLength, resolves.imageblockSampleLength);
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setThreadgroupMemoryLength:16 offset:0 atIndex:0];
+        draw(encoder, writes);
+        dispatchTiles(encoder, fills);
+        const float bonus = 4.5f;
+        [encoder setTileBytes:&bonus length:sizeof bonus atIndex:0];
+        dispatchTiles(encoder, resolves);
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageTile beforeStages:MTLRenderStageFragment];
+        draw(encoder, addsTg);
+    });
+    expectPixels(image, @"explicit imageblock + threadgroup", ^Color(int x, int y) { return {float(x), float(y), 20.f, 33.5f}; });
+
+    // Metal 4 path: fragment tile pipeline in suspending/resuming encoders with MTLRenderStageTile argument table.
+    MTL4TileRenderPipelineDescriptor *desc4 = [MTL4TileRenderPipelineDescriptor new];
+    desc4.tileFunctionDescriptor = named(functions, @"f_tile4");
+    desc4.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    desc4.threadgroupSizeMatchesTileSize = YES;
+    NSError *error;
+    id<MTLRenderPipelineState> tile4 = [metal4().compiler newRenderPipelineStateWithDescriptor:desc4 compilerTaskOptions:nil error:&error];
+    require(tile4, @"no Metal 4 fragment tile pipeline: %@", error.localizedDescription);
+    id<MTLRenderPipelineState> sheet = made(render4(functions));
+    id<MTLTexture> image4 = used(target(128, 96));
+    std::vector<id<MTL4CommandBuffer>> both;
+    for (int i = 0; i < 2; i++) {
+        id<MTL4ArgumentTable> arguments = table(1);
+        [arguments setAddress:usedBuffer(std::vector<float>{2, float(i)}).gpuAddress atIndex:0];
+        both.push_back(recorded(^(id<MTL4CommandBuffer> commands) {
+            MTL4RenderEncoderOptions half = i ? MTL4RenderEncoderOptionResuming : MTL4RenderEncoderOptionSuspending;
+            id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:onto(image4) options:half];
+            if (!i) {
+                [encoder setRenderPipelineState:sheet];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [encoder setArgumentTable:arguments atStages:MTLRenderStageTile];
+            [encoder setRenderPipelineState:tile4];
+            [encoder dispatchThreadsPerTile:MTLSizeMake(encoder.tileWidth, encoder.tileHeight, 1)];
+            [encoder endEncoding];
+        }));
+    }
+    commit(both);
+    expectPixels(image4, @"Metal 4 fragment tile twice", ^Color(int, int) { return {5, 5, 5, 5}; });
+}

@@ -88,6 +88,8 @@ void freeShader(Device *, ShaderCode *);
 // Chain it to a VkPipelineShaderStageCreateInfo whose module is null.
 struct ShaderLink { VkStructureType sType; const void *pNext; void *shader; };
 ShaderLink link(ShaderCode *);
+// A triangle over the whole viewport for every layer, from three vertices without inputs; shader is null without memory for it.
+ShaderLink fullscreenVertex(Device *);
 
 // ---- recording
 
