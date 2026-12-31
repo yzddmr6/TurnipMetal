@@ -210,6 +210,62 @@ fragment Out f(float4 position [[position]]) { return {float4(1), uint(position.
     }
 }
 
+CASE("msaa.post-depth-coverage") {
+    for (NSUInteger samples : sampleCounts()) {
+        id<MTLRenderPipelineState> occluder = sampling(@R"metal(
+vertex float4 v(uint id [[vertex_id]], constant float2 *points [[buffer(0)]]) { return place(points[id], 32, 0.25); }
+fragment float4 f() { return 0; }
+)metal", samples, ^(MTLRenderPipelineDescriptor *descriptor) {
+            descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            descriptor.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        });
+        id<MTLRenderPipelineState> probe = sampling(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id, 0.5); }
+[[early_fragment_tests]] fragment float4 f(uint mask [[sample_mask, post_depth_coverage]]) {
+    return float4(mask, 0, 0, 1);
+}
+)metal", samples, ^(MTLRenderPipelineDescriptor *descriptor) {
+            descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        });
+        id<MTLTexture> image = multisampled(32, 32, samples);
+        id<MTLTexture> depth = multisampled(32, 32, samples, MTLPixelFormatDepth32Float);
+        MTLRenderPassDescriptor *pass = withDepth(passTo(image), depth, 1.0);
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLDepthStencilState> writeDepth = depthTest(MTLCompareFunctionAlways, true);
+        id<MTLDepthStencilState> testDepth = depthTest(MTLCompareFunctionLess, false);
+        render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setDepthStencilState:writeDepth];
+            drawTriangle(encoder, occluder);
+            [encoder setDepthStencilState:testDepth];
+            [encoder setRenderPipelineState:probe];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        });
+        std::vector<MTLSamplePosition> places = positions(samples);
+        std::vector<Color> stored = samplesOf(image);
+        const uint32_t fullMask = (1u << samples) - 1;
+        size_t partial = 0;
+        int wrong = 0;
+        NSString *first;
+        for (size_t pixel = 0; pixel < 32 * 32; pixel++) {
+            uint32_t wantMask = 0;
+            for (NSUInteger s = 0; s < samples; s++)
+                if (!covers(shape, {double(pixel % 32) + places[s].x, double(pixel / 32) + places[s].y}))
+                    wantMask |= 1u << s;
+            if (wantMask && wantMask != fullMask) partial++;
+            for (NSUInteger s = 0; s < samples; s++) {
+                const bool visible = wantMask >> s & 1;
+                const Color want = visible ? Color{float(wantMask), 0, 0, 1} : Color{0, 0, 0, 0};
+                const Color got = stored[pixel * samples + s];
+                if (got != want && !wrong++)
+                    first = [NSString stringWithFormat:@"pixel (%zu, %zu) sample %lu is %@, not %@",
+                                                       pixel % 32, pixel / 32, s, text(got), text(want)];
+            }
+        }
+        expect(partial > 0, @"%lux: no partially occluded pixel on triangle edge", samples);
+        expect(!wrong, @"%lux: %d of %zu samples are wrong; %@", samples, wrong, stored.size(), first);
+    }
+}
+
 CASE("msaa.alpha-to-coverage-and-one") {
     id<MTLRenderPipelineState> state = sampling(@R"metal(
 vertex float4 v(uint id [[vertex_id]]) { return cover(id); }

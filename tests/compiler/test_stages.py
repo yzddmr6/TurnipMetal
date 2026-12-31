@@ -62,9 +62,10 @@ def varying(n, location):
 
 
 class Target:
-    def __init__(self, heap, clear=(0.0,) * 4):
-        self.slot = heap.texture(1, RGBA32F, 16, SIZE, SIZE)
-        lab.upload(self.slot, struct.pack('<4f', *clear) * SIZE * SIZE)
+    def __init__(self, heap, clear=(0.0,) * 4, samples=1):
+        self.slot = heap.texture(1, RGBA32F, 16, SIZE, SIZE, samples=samples)
+        if samples == 1:
+            lab.upload(self.slot, struct.pack('<4f', *clear) * SIZE * SIZE)
 
     def pixels(self):
         data = lab.download(self.slot, SIZE * SIZE * 16)
@@ -72,17 +73,17 @@ class Target:
 
 
 def draw(vertex, shade, targets, vertices=3, instances=1, tessellation=(0, 0, 0, 0), buffers=None, factors=b'', indices=None, color_codes=0, depth=-1, depth_compare=0,
-         positions=(0x88,) * 8, pushed=None, tiles=(0, 0, 0), threadgroup=None):
+         positions=(0x88,) * 8, pushed=None, tiles=(0, 0, 0), threadgroup=None, samples=1):
     """pushed: the push constants of a command, behind those that lead to the buffers of the functions."""
     heap = lab.Heap()
     heap.next = max(t.slot for t in targets) + 2
     commanded = pushed is not None
-    shade_nir, shade_header = lab.compile(air.assemble(shade), lab.FRAGMENT, color_codes=color_codes, takes_commands=commanded)
+    shade_nir, shade_header = lab.compile(air.assemble(shade), lab.FRAGMENT, samples=samples, color_codes=color_codes, takes_commands=commanded)
     vertex_nir, vertex_header = lab.compile(air.assemble(vertex), lab.VERTEX, tessellation=tessellation, varyings=shade_header.varyings,
                                             takes_commands=commanded)
     records = [lab.record(vertex_header, heap, buffers, factors=factors)[0],
                lab.record(shade_header, heap, buffers, positions=positions, tiles=tiles, threadgroup=threadgroup)[0]]
-    d = lab.Draw(vertices=vertices, instances=instances, topology=3, width=SIZE, height=SIZE, layers=1, samples=1, depth=depth, depthCompare=depth_compare)
+    d = lab.Draw(vertices=vertices, instances=instances, topology=3, width=SIZE, height=SIZE, layers=1, samples=samples, depth=depth, depthCompare=depth_compare)
     for i in range(8):
         d.colours[i] = targets[i].slot if i < len(targets) else -1
     d.constants[0], d.constants[1] = records[0].address, records[1].address
@@ -274,6 +275,47 @@ class DepthTests(unittest.TestCase):
             never = 0
             draw(corners(), shade.replace('}}}', '}}, !"early_fragment_tests"}') if early else shade, [target], buffers={0: memory.address}, depth=depth, depth_compare=never)
             self.assertEqual(1 - early, memory.bytes()[0])
+
+    def test_post_depth_coverage_masks_occluded_samples(self):
+        """A closer triangle occludes x < 8.5, covering two of the four samples at x = 8 (llvmpipe's 4x positions)."""
+        fill = lambda z: VERTEX.format(types='<4 x float>', parameters='', outputs='',
+                                       body=f'%q = insertelement <4 x float> %p, float {z}, i32 2\n%r1 = insertvalue <{{ <4 x float> }}> %r0, <4 x float> %q, 0\nret <{{ <4 x float> }}> %r1')
+        left_half = '''define <{ <4 x float> }> @occluder(i32 %id) {
+%zero = icmp eq i32 %id, 0
+%two = icmp eq i32 %id, 2
+%x = select i1 %zero, float -9.0, float 0.0625
+%y = select i1 %two, float 3.0, float -1.0
+%p0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.25, float 1.0>, float %x, i32 0
+%p = insertelement <4 x float> %p0, float %y, i32 1
+%r = insertvalue <{ <4 x float> }> undef, <4 x float> %p, 0
+ret <{ <4 x float> }> %r
+}
+!air.vertex = !{!0}
+!0 = !{ptr @occluder, !{!{!"air.position"}}, !{!{i32 0, !"air.vertex_id"}}}
+'''
+        plain = fragment('ret <4 x float> zeroinitializer', [])
+        always, less = 7, 1
+        for post in (False, True):
+            heap = lab.Heap()
+            target, depth = Target(heap, samples=4), heap.texture(1, D32F, 4, SIZE, SIZE, samples=4)
+            draw(fill('0.75'), plain, [target], depth=depth, depth_compare=always, samples=4)
+            draw(left_half, plain, [target], depth=depth, depth_compare=always, samples=4)
+            mask_meta = '!"air.sample_mask_in", !"air.post_depth_coverage"' if post else '!"air.sample_mask_in"'
+            shade = fragment('''%xf = extractelement <4 x float> %pos, i32 0
+%yf = extractelement <4 x float> %pos, i32 1
+%x = fptoui float %xf to i32
+%y = fptoui float %yf to i32
+%row = mul i32 %y, 16
+%idx = add i32 %row, %x
+%slot = getelementptr i32, ptr addrspace(1) %out, i32 %idx
+store i32 %mask, ptr addrspace(1) %slot
+ret <4 x float> zeroinitializer''', [('<4 x float> %pos', '!"air.position"'), ('i32 %mask', mask_meta),
+                                     ('ptr addrspace(1) %out', '!"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"')]).replace('}}}', '}}, !"early_fragment_tests"}')
+            out = lab.Buffer(bytes(4 * SIZE * SIZE))
+            draw(fill('0.5'), shade, [target], buffers={0: out.address}, depth=depth, depth_compare=less, samples=4)
+            masks = struct.unpack(f'<{SIZE * SIZE}I', out.bytes())
+            row = 8 * SIZE
+            self.assertEqual((0, 0b1010 if post else 0b1111, 0b1111), (masks[row + 2], masks[row + 8], masks[row + 12]))
 
 
 class Attachments(unittest.TestCase):

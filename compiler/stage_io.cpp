@@ -614,7 +614,10 @@ Value Translator::argument(const Input &input) {
     }
     if (kind == "stage_in" || kind == "patch_input" || kind == "patch_control_point_input")
         throw Refusal("The stage_in arguments of kernels and patches have to be turned into buffer reads first");
-    if (nir_def *value = t->isIntOrIntVectorTy() || t->isFPOrFPVectorTy() ? systemValue(kind) : nullptr) return {fit(value, t)};
+    if (nir_def *value = t->isIntOrIntVectorTy() || t->isFPOrFPVectorTy() ? systemValue(kind) : nullptr) {
+        if (kind == "sample_mask_in" && input.has("post_depth_coverage")) shader->info.fs.post_depth_coverage = true;
+        return {fit(value, t)};
+    }
     throw Refusal("The argument attribute " + kind.str() + " is not supported");
 }
 

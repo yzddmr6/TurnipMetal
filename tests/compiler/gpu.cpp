@@ -326,8 +326,10 @@ EXPORT void gpu_open() {
     f13.robustImageAccess = f14.pipelineRobustness = false;
     float priority = 1;
     VkDeviceQueueCreateInfo qci{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
-    const char *extensions[] = {VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME};
-    VkDeviceCreateInfo dci{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = 3, .ppEnabledExtensionNames = extensions};
+    const char *extensions[] = {VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME,
+                                VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME};
+    VkDeviceCreateInfo dci{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                           .enabledExtensionCount = uint32_t(std::size(extensions)), .ppEnabledExtensionNames = extensions};
     check(CreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
 #define RESOLVE(name) vk.name = reinterpret_cast<PFN_vk##name>(GetDeviceProcAddr(device, "vk" #name));
     FUNCTIONS(RESOLVE)
@@ -371,7 +373,7 @@ EXPORT void gpu_texture(uint32_t slot, uint32_t apart, uint32_t view, uint32_t f
     const bool depthFormat = format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D16_UNORM;
     const auto type = view == VK_IMAGE_VIEW_TYPE_1D || view == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_TYPE_1D : view == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     const bool cube = view == VK_IMAGE_VIEW_TYPE_CUBE || view == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | (samples == 1 ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VkImageUsageFlags(0));
     if (depthFormat) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else usage |= VK_IMAGE_USAGE_STORAGE_BIT | (type == VK_IMAGE_TYPE_2D ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0);
     VkImageCreateInfo ici{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : VkImageCreateFlags(0), .imageType = type, .format = t.format, .extent = t.extent,
@@ -385,8 +387,10 @@ EXPORT void gpu_texture(uint32_t slot, uint32_t apart, uint32_t view, uint32_t f
     CHECK(BindImageMemory(device, t.image, memory, 0));
     auto range = everything();
     if (depthFormat) range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    VkHostImageLayoutTransitionInfoEXT transition{.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, .image = t.image, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .subresourceRange = range};
-    CHECK(TransitionImageLayoutEXT(device, 1, &transition));
+    if (samples == 1) {
+        VkHostImageLayoutTransitionInfoEXT transition{.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, .image = t.image, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .subresourceRange = range};
+        CHECK(TransitionImageLayoutEXT(device, 1, &transition));
+    }
     VkImageViewCreateInfo vci{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t.image, .viewType = VkImageViewType(view), .format = t.format, .subresourceRange = range};
     CHECK(CreateImageView(device, &vci, nullptr, &t.view));
     VkDescriptorImageInfo info{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
