@@ -23,6 +23,8 @@ struct GpuJob {
     uint32_t cold=0;                                   /* of its surfaces, those whose pages are not the GPU's yet; under the scheduler's lock */
     bool skipped=false;                                /* it runs nothing and still signals */
     bool stood=false;                                  /* the GPU was in it when a recovery that blamed nobody began */
+    bool deferred=false;                               /* retired() publishes queue and signals after signalling IOSurfaceSharedEvent */
+    GpuRun run{};                                      /* published into queue->run when the job publishes */
     uint16_t ibs=0,surfaces=0,writes=0,signals=0;      /* writes: how many of its surfaces, the first ones, it writes */
     uint16_t waits=0;                                  /* one per surface, for the write it follows, and the caller's */
     uint16_t ranges=0;                                 /* not zero: it is GpuDevice::rebind()'s, and no ring's */
@@ -59,7 +61,7 @@ public:
     GpuJob *takeBind();
     void bound(GpuJob *);
     void halt(bool halted) {halted_=halted;}
-    /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
+    /* Any context, the fence interrupt's included: publishes what the rings finished, or leaves it to publish(); whether that was anything. */
     bool complete();
     bool running() const
     {
@@ -71,6 +73,9 @@ public:
      * is gone, which may never end; nothing is placed until then, for a recovery runs whatever else is on the rings from its beginning. */
     bool tick();
     GpuJob *takeDone();
+    bool hasDeferred() const {return __atomic_load_n(&deferred_,__ATOMIC_ACQUIRE)!=0;}
+    /* Publishes deferred jobs from takeDone() in order, once their IOSurfaceSharedEvents have been signalled. */
+    void publish(GpuJob *done);
     /* False when the timeline has moved on since. */
     bool ran(const GpuMoment &,GpuRun *);
     /* The GPU stopped for a recovery. The job it stood in is skipped when the hang can be a job's fault (or it stood there twice); the rest
@@ -95,6 +100,7 @@ private:
     GpuJobList pending_,binds_;                        /* the line; binds_: of it, the jobs with ranges */
     Lane lanes_[GpuRings::Count];                     /* under completion_, as the next one */
     GpuJobList done_;
+    uint32_t deferred_=0;                              /* jobs waiting for retired() to signal their IOSurfaceSharedEvents */
     uint64_t placed_=0;                                /* jobs put on the rings */
     bool halted_=false;
     unsigned ringFor(GpuJob *) const;

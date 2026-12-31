@@ -211,10 +211,13 @@ typedef struct {
 @interface _MTLFence : _MTLObjectWithLabel <MTLFence>
 @end
 
-@interface MTLSharedEventHandle (SPI)
-- (nullable instancetype)initWithSharedEvent:(id<MTLSharedEvent>)event;
-- (mach_port_t)eventPort;
-- (uint64_t)labelTraceID;
+@interface IOSurfaceSharedEvent : NSObject
+@property (readonly) mach_port_t eventPort;
+@end
+
+@interface _MTLSharedEvent : IOSurfaceSharedEvent <MTLSharedEvent>
+- (nullable instancetype)initWithMachPort:(mach_port_t)machPort;
+- (nullable instancetype)initWithSharedEventHandle:(nullable MTLSharedEventHandle *)handle;
 @end
 
 // Metal's own in macOS 27, which the public headers of 26 do not have yet.

@@ -91,21 +91,26 @@ void GpuDevice::assign(GpuBuffer *sparse,const GpuBindRange &range,GpuBuffer *me
 void GpuDevice::rebind()
 {
     for(;;) {
-        GpuHeld pages(pages_);
-        GpuJob *job;
-        bool skipped;
+        bool deferred=false;
         {
+            GpuHeld pages(pages_);
+            GpuJob *job;
+            bool skipped;
+            {
+                GpuHeld held(lock_);
+                if(!(job=scheduler_.takeBind()))break;
+                skipped=job->skipped;
+            }
+            GpuBuffer *const memory=job->memory;
+            if(!skipped && !(skipped=(memory && memory->applied!=GpuPurge::Keep) ||
+                config_.space->rebind(&job->sparse->range,job->range(),job->ranges,memory?&memory->memory:nullptr,memory?memory->access:GpuAccess{})))
+                for(unsigned i=0;i<job->ranges;++i)assign(job->sparse,job->range()[i],memory);
             GpuHeld held(lock_);
-            if(!(job=scheduler_.takeBind()))break;
-            skipped=job->skipped;
+            job->skipped=skipped;
+            scheduler_.bound(job);
+            deferred=scheduler_.hasDeferred();
         }
-        GpuBuffer *const memory=job->memory;
-        if(!skipped && !(skipped=(memory && memory->applied!=GpuPurge::Keep) ||
-            config_.space->rebind(&job->sparse->range,job->range(),job->ranges,memory?&memory->memory:nullptr,memory?memory->access:GpuAccess{})))
-            for(unsigned i=0;i<job->ranges;++i)assign(job->sparse,job->range()[i],memory);
-        GpuHeld held(lock_);
-        job->skipped=skipped;
-        scheduler_.bound(job);
+        if(deferred)retired();
     }
     retired();
 }
@@ -342,7 +347,10 @@ void GpuDevice::destroy(GpuSurface *s)
     if(s->range.mapped)unpin(s);
     config_.space->release(&s->range);
     s->memory.release();
-    if(s->written.timeline)s->written.timeline->release();
+    if(s->written.timeline) {
+        GpuHeld held(lock_);
+        dropTimelineLocked(s->written.timeline);
+    }
     config_.services.surface_done(s->surface,s->watch);
     delete s;
 }
@@ -375,10 +383,13 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
         GpuHeld held(lock_);
         const GpuSurface *s=surfaceLocked(surface);
         if(!s || !s->written.timeline)return kIOReturnSuccess;
-        written=s->written;written.timeline->retain();
+        written=s->written;++written.timeline->references;
     }
     const IOReturn status=waitMoment(written,deadline,run);
-    written.timeline->release();
+    {
+        GpuHeld held(lock_);
+        dropTimelineLocked(written.timeline);
+    }
     return status;
 }
 

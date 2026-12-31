@@ -21,12 +21,7 @@ static Event *event(const GpuEventCreate &request) {
 }
 
 Event *makeEvent(Device *, uint64_t value) { return event({.initial = value}); }
-Event *openEvent(Device *, mach_port_t port) { return event({.port = port}); }
-
-mach_port_t exportEvent(Device *, Event *event) {
-    GpuPort port;
-    return kernel::call(GpuMethodEventExport, GpuHandle{event->handle}, &port) == KERN_SUCCESS ? port.name : MACH_PORT_NULL;
-}
+Event *openEvent(Device *, mach_port_t port) { return port ? event({.port = port}) : nullptr; }
 
 uint64_t value(const Event *event) { return kernel::slot(event->slot); }
 void signal(Device *, Event *event, uint64_t value) { kernel::call(GpuMethodEventSignal, GpuPoint{event->handle, value}); }
@@ -97,32 +92,14 @@ bool wait(Device *, const Queue *queue, uint64_t value, uint64_t deadline) {
     return wait({queue->kernel.handle, value}, queue->kernel.value_slot, deadline);
 }
 
-bool wait(Device *, const Event *event, uint64_t value, uint64_t deadline) { return wait({event->handle, value}, event->slot, deadline); }
-
-struct AnyOf { GpuWait wait; GpuPoint points[mostWaitPoints]; };
-static_assert(sizeof(AnyOf) <= GpuMaxInput && sizeof(AnyOf) + sizeof(GpuPoint) > GpuMaxInput);
-
-static bool sleepUntil(AnyOf &any, size_t count) {
-    any.wait = {.deadline = UINT64_MAX, .count = uint32_t(count), .flags = GpuWaitAny};
+bool waitAny(Device *, const Queue *queue, uint64_t value, const EventPoint &event) {
+    struct { GpuWait wait; GpuPoint points[2]; } any = {{.deadline = UINT64_MAX, .count = 2, .flags = GpuWaitAny},
+                                                        {{queue->kernel.handle, value}, {event.event->handle, event.value}}};
     kern_return_t result;
     do {                                               // a signal to the thread ends the call early
-        result = kernel::call(GpuMethodWait, &any, sizeof any.wait + count * sizeof(GpuPoint), nullptr, 0);
+        result = kernel::call(GpuMethodWait, any);
     } while (result == kIOReturnTimeout);
     return result == KERN_SUCCESS;
-}
-
-bool waitAny(Device *, std::span<const EventPoint> events) {
-    AnyOf any;
-    assert(events.size() <= mostWaitPoints);
-    std::ranges::transform(events, any.points, [](const EventPoint &one) { return GpuPoint{one.event->handle, one.value}; });
-    return sleepUntil(any, events.size());
-}
-
-bool waitAny(Device *, const Queue *queue, uint64_t value, const EventPoint &event) {
-    AnyOf any;
-    any.points[0] = {queue->kernel.handle, value};
-    any.points[1] = {event.event->handle, event.value};
-    return sleepUntil(any, 2);
 }
 
 }  // namespace adreno

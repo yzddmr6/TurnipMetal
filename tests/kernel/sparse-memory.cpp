@@ -348,10 +348,28 @@ static void anything()
     CHECK(rig.device.wiredBytes()==memories.size()*MemoryPages*Page+GpuBuffer::sparseBytes(SparsePages*uint64_t(Page)) && rig.faults.empty());
 }
 
+/* Consecutive sparse bind jobs on one queue that wait for and signal IOSurfaceSharedEvents. */
+static void sharedBind()
+{
+    Rig rig;
+    Program a(rig);
+    const GpuBoCreated m1=a.bo(Page),m2=a.bo(Page);
+    *a.cpu(m1,0)=11;*a.cpu(m2,0)=22;
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(1,{&a.task});
+    const GpuEventCreated ev=a.importEvent(1);
+    a.bind(a.q.handle,{a.sparse.handle,m1.handle,{{0,0,1}},{{ev.handle,1}},{{ev.handle,2}}});
+    a.bind(a.q.handle,{a.sparse.handle,m2.handle,{{1,0,1}},{},{{ev.handle,3}}});
+    rig.settle();
+    CHECK(!rig.load(a.at(0)) && !rig.load(a.at(1)));
+    se->signal(1);
+    rig.settle();
+    CHECK(rig.load(a.at(0))==11 && rig.load(a.at(1))==22 && se->completedValue()==3 && a.done()==2);
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    nothing();binding();order();meanwhile();lifetimes();olderJobs();refusals();hung();scarce();anything();
+    nothing();binding();order();meanwhile();lifetimes();olderJobs();refusals();hung();scarce();anything();sharedBind();
     HostShutdown();
     if(!failures)std::puts("sparse memory: ok");
     return failures!=0;

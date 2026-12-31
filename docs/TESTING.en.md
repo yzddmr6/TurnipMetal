@@ -21,7 +21,7 @@ tools/test driver/Hazards.h     # what a change of this file concerns
 | `backend` | The backend, built for this machine with the real Mesa, against a kernel that keeps what is submitted: the command streams and the use of memory |
 | `compiler` | Shaders in AIR through the compiler; Mesa's software Vulkan driver runs the result and the test compares what it computes |
 | `driver-contract` | The built driver against the protocols of the system's Metal.framework: no required method is missing, no argument type differs |
-| `hazards`, `retirement`, `residency`, `notifications`, `pipeline-variants` | One header of `driver/` each |
+| `hazards`, `retirement`, `residency`, `pipeline-variants` | One header of `driver/` each |
 | `compare` | How `metal-bench --compare` tells that a line got better or worse |
 | `conformance` | The references of the conformance program, and that its shaders compile |
 | `build-trees` | `tools/build` starts over with another toolchain or LLVM |

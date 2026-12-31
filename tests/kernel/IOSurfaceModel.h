@@ -5,6 +5,8 @@
 #define IOSURFACE_MODEL_H
 #include "GpuHost.h"
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -36,7 +38,7 @@ public:
     const unsigned buffer,plane;
     IOSurfaceDeviceCache(IOSurface *s,void *a,unsigned b,unsigned p):surface(s),accelerator(a),buffer(b),plane(p) {}
     void setControlFunc(void *,DeviceCacheControl f) {control_=f;}
-    void retain() {++references_;}
+    void retain() override {++references_;}
     void release() override;
     void call(unsigned operation,unsigned long long argument=0) {if(control_)control_(accelerator,this,operation,argument,0);}
 };
@@ -74,7 +76,7 @@ public:
     bool memory_valid=true;                            /* and not only what the current cache's device has */
     Caches caches;
     IOSurface(IOMemoryDescriptor *m,uint64_t o,uint64_t b,std::set<void *> v):memory(m),offset(o),bytes(b),visible(std::move(v)) {}
-    void retain() {++references;}
+    void retain() override {++references;}
     void release() override {--references;}
 
     IOSurfaceDeviceCache *findDeviceCache(void *accelerator,unsigned buffer,unsigned plane)
@@ -133,12 +135,181 @@ inline void IOSurfaceDeviceCache::release()
 }
 
 /* What GpuSurfaceCache.cpp links with. */
-class IOSurfaceSharedEvent {public: std::atomic<uint64_t> value=0;};
+class IOSurfaceSharedEvent;
+class IOSurfaceSharedEventListener;
+using EventNotify=void (*)(OSObject *,IOSurfaceSharedEvent *,unsigned long long,unsigned long long);
+
+class IOSurfaceSharedEventListener final:public OSObject {
+    struct Delivery {
+        IOSurfaceSharedEvent *event;
+        uint64_t value,options;
+        OSObject *target;
+        EventNotify callback;
+    };
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Delivery> queue_;
+    unsigned in_flight_=0;
+    bool stop_=false;
+    std::thread worker_;
+    std::atomic<int> references_{1};
+public:
+    bool fail_notify=false;
+    IOSurfaceSharedEventListener():worker_([this] {run();}) {}
+    ~IOSurfaceSharedEventListener() {shutdown();}
+    void retain() override {++references_;}
+    void release() override
+    {
+        if(references_.fetch_sub(1)<=0) {
+            std::puts("panic: IOSurfaceSharedEventListener over-released");
+            std::_Exit(1);
+        }
+    }
+    void enqueue(IOSurfaceSharedEvent *event,uint64_t value,uint64_t options,OSObject *target,EventNotify callback)
+    {
+        retain();
+        {
+            std::lock_guard<std::mutex> g(mutex_);
+            queue_.push_back({event,value,options,target,callback});
+        }
+        cv_.notify_one();
+    }
+    void drain()
+    {
+        std::unique_lock<std::mutex> g(mutex_);
+        cv_.wait(g,[this] {return queue_.empty() && !in_flight_;});
+    }
+    void shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> g(mutex_);
+            if(stop_)return;
+            stop_=true;
+        }
+        cv_.notify_all();
+        if(worker_.joinable())worker_.join();
+    }
+    static IOSurfaceSharedEventListener &singleton()
+    {
+        static IOSurfaceSharedEventListener instance;
+        return instance;
+    }
+private:
+    void run();
+};
+
+class IOSurfaceSharedEvent final:public OSObject {
+    struct Pending {
+        IOSurfaceSharedEventListener *listener;
+        uint64_t value,options;
+        OSObject *target;
+        EventNotify callback;
+    };
+    std::mutex mutex_;
+    uint64_t value_=0;
+    std::vector<Pending> pending_;
+public:
+    std::set<void *> visible;                          /* tasks holding a send right to this event */
+    std::atomic<int> references{1};                    /* 1 = the test's own in ports() */
+    std::atomic<unsigned> notify_calls{0};
+    std::atomic<unsigned> signal_calls{0};
+    explicit IOSurfaceSharedEvent(std::set<void *> v,uint64_t initial=0):value_(initial),visible(std::move(v)) {}
+    void retain() override {++references;}
+    void release() override
+    {
+        if(references.fetch_sub(1)<=0) {
+            std::puts("panic: IOSurfaceSharedEvent over-released");
+            std::_Exit(1);
+        }
+    }
+    uint64_t completedValue()
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return value_;
+    }
+    void signal(uint64_t value)
+    {
+        ++signal_calls;
+        std::vector<Pending> ready;
+        uint64_t current;
+        {
+            std::lock_guard<std::mutex> g(mutex_);
+            if(value>value_)value_=value;
+            current=value_;
+            for(auto it=pending_.begin();it!=pending_.end();) {
+                if(it->value<=current) {ready.push_back(*it);it=pending_.erase(it);}
+                else ++it;
+            }
+        }
+        for(const Pending &p:ready)p.listener->enqueue(this,current,p.options,p.target,p.callback);
+    }
+    IOReturn addNotify(IOSurfaceSharedEventListener *listener,uint64_t value,uint64_t options,OSObject *target,EventNotify callback)
+    {
+        ++notify_calls;
+        if(listener->fail_notify)return kIOReturnNoMemory;
+        retain();
+        target->retain();
+        bool immediate=false;
+        uint64_t current=0;
+        {
+            std::lock_guard<std::mutex> g(mutex_);
+            if(value_>=value) {immediate=true;current=value_;}
+            else pending_.push_back({listener,value,options,target,callback});
+        }
+        if(immediate)listener->enqueue(this,current,options,target,callback);
+        return kIOReturnSuccess;
+    }
+    void discardPending()
+    {
+        std::vector<Pending> dropped;
+        {
+            std::lock_guard<std::mutex> g(mutex_);
+            dropped.swap(pending_);
+        }
+        for(const Pending &p:dropped) {p.target->release();release();}
+    }
+    size_t pendingCount()
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return pending_.size();
+    }
+    static std::map<uint32_t,std::unique_ptr<IOSurfaceSharedEvent>> &ports()
+    {
+        static std::map<uint32_t,std::unique_ptr<IOSurfaceSharedEvent>> all;
+        return all;
+    }
+};
+
+inline void IOSurfaceSharedEventListener::run()
+{
+    std::unique_lock<std::mutex> g(mutex_);
+    for(;;) {
+        cv_.wait(g,[this] {return stop_ || !queue_.empty();});
+        if(stop_ && queue_.empty())return;
+        Delivery d=queue_.front();
+        queue_.pop_front();
+        ++in_flight_;
+        g.unlock();
+        d.callback(d.target,d.event,d.value,d.options);
+        d.target->release();
+        d.event->release();
+        release();
+        g.lock();
+        --in_flight_;
+        if(queue_.empty() && !in_flight_)cv_.notify_all();
+    }
+}
+
 IOSurfaceDeviceCache *cacheOf(OSObject *,void *,unsigned,unsigned) __asm("__ZN9IOSurface25deviceCacheForAcceleratorEPvjj");
 void cacheSetControl(IOSurfaceDeviceCache *,void *,DeviceCacheControl) __asm("__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE");
 int cacheSetCurrent(IOSurfaceDeviceCache *) __asm("__ZN20IOSurfaceDeviceCache10setCurrentEv");
 void cacheMemoryValid(IOSurfaceDeviceCache *,bool) __asm("__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb");
-void eventSignal(IOSurfaceSharedEvent *,uint64_t) __asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
+IOSurfaceSharedEvent *ioSharedEventRetainFromTask(task_t,uint32_t) __asm("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj");
+unsigned long long ioSharedEventValue(const IOSurfaceSharedEvent *) __asm("__ZNK20IOSurfaceSharedEvent17getCompletedValueEv");
+void eventSignal(IOSurfaceSharedEvent *,unsigned long long) __asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
+IOSurfaceSharedEventListener *ioSharedEventListener(thread_call_priority_t) __asm("__ZN28IOSurfaceSharedEventListener8listenerE22thread_call_priority_t");
+IOReturn ioSharedEventNotify(IOSurfaceSharedEvent *,IOSurfaceSharedEventListener *,unsigned long long,unsigned long long,OSObject *,EventNotify)
+    __asm("__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE");
 IOSurfaceDeviceCache *cacheOf(OSObject *s,void *accelerator,unsigned buffer,unsigned plane)
 {
     return static_cast<IOSurface *>(s)->findDeviceCache(accelerator,buffer,plane);
@@ -155,5 +326,25 @@ void cacheMemoryValid(IOSurfaceDeviceCache *cache,bool)
     IOSurface &s=*cache->surface;
     s.lock.lock();s.memory_valid=true;s.lock.unlock();
 }
-void eventSignal(IOSurfaceSharedEvent *event,uint64_t value) {event->value=value;}
+IOSurfaceSharedEvent *ioSharedEventRetainFromTask(task_t task,uint32_t port)
+{
+    const auto found=IOSurfaceSharedEvent::ports().find(port);
+    if(found==IOSurfaceSharedEvent::ports().end() || !found->second->visible.count(task))return nullptr;
+    found->second->retain();
+    return found->second.get();
+}
+unsigned long long ioSharedEventValue(const IOSurfaceSharedEvent *event)
+{
+    return const_cast<IOSurfaceSharedEvent *>(event)->completedValue();
+}
+void eventSignal(IOSurfaceSharedEvent *event,unsigned long long value) {event->signal(value);}
+IOSurfaceSharedEventListener *ioSharedEventListener(thread_call_priority_t)
+{
+    return &IOSurfaceSharedEventListener::singleton();
+}
+IOReturn ioSharedEventNotify(IOSurfaceSharedEvent *event,IOSurfaceSharedEventListener *listener,unsigned long long value,
+    unsigned long long options,OSObject *target,EventNotify callback)
+{
+    return event->addNotify(listener,value,options,target,callback);
+}
 #endif

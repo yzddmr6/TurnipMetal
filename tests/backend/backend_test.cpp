@@ -2241,36 +2241,44 @@ static void withoutCommandsAJobIsItsWaits(Queue *queue) {
     const EventPoint waits[] = {{event, 4}}, signals[] = {{event, 5}};
     const uint64_t done = submit(device, queue, {}, {}, waits, signals);
     CHECK(done && fake::jobs.back().ibs.empty() && completed(queue) < done);
-    CHECK(!wait(device, event, 5, mach_absolute_time() + 24000));
+    CHECK(!value(event));
     signal(device, event, 4);
-    CHECK(completed(queue) == done && wait(device, event, 5, UINT64_MAX));
+    CHECK(completed(queue) == done && value(event) == 5);
     freeEvent(device, event);
 }
 
 static void eventsCrossProcesses() {
-    Event *event = makeEvent(device, 3);
-    const mach_port_t port = exportEvent(device, event);
-    CHECK(port);
+    const mach_port_t port = fake::makeEventPort(3);
+    Event *event = openEvent(device, port);
     Event *same = openEvent(device, port);
-    CHECK(same && value(same) == 3);
+    CHECK(event && same && value(event) == 3 && value(same) == 3);
     signal(device, same, 8);
-    CHECK(value(event) == 8 && !openEvent(device, 0xdead));
+    CHECK(value(event) == 8 && !openEvent(device, 0) && !openEvent(device, 0xdead));
     freeEvent(device, event);
     freeEvent(device, same);
 }
 
-static void oneOfSeveralEventsIsEnough() {
-    Event *never = makeEvent(device, 0), *soon = makeEvent(device, 0);
-    const EventPoint points[] = {{never, 1}, {soon, 3}};
-    std::thread other([&] {
+static void theQueueOrTheEventIsEnough() {
+    Queue *queue = makeQueue(device);
+    Event *gate = makeEvent(device, 0), *bell = makeEvent(device, 0);
+    const EventPoint waits[] = {{gate, 1}};
+    const uint64_t last = submit(device, queue, {}, {}, waits, {});
+    std::thread rings([&] {
         usleep(5000);
-        signal(device, soon, 2);
-        signal(device, soon, 3);
+        signal(device, bell, 2);
+        signal(device, bell, 3);
     });
-    CHECK(waitAny(device, points) && value(soon) == 3 && !value(never));
-    other.join();
-    freeEvent(device, never);
-    freeEvent(device, soon);
+    CHECK(waitAny(device, queue, last, {bell, 3}) && value(bell) == 3 && completed(queue) < last);
+    rings.join();
+    std::thread opens([&] {
+        usleep(5000);
+        signal(device, gate, 1);
+    });
+    CHECK(waitAny(device, queue, last, {bell, 4}) && completed(queue) == last && value(bell) == 3);
+    opens.join();
+    freeEvent(device, bell);
+    freeEvent(device, gate);
+    freeQueue(device, queue);
 }
 
 static void aClosedQueueFinishesItsJobs() {
@@ -2373,7 +2381,7 @@ int main(int, char **arguments) {
     waitingReadsMemoryFirst(queue);
     withoutCommandsAJobIsItsWaits(queue);
     eventsCrossProcesses();
-    oneOfSeveralEventsIsEnough();
+    theQueueOrTheEventIsEnough();
     aClosedQueueFinishesItsJobs();
     aCommandBufferIsUsedAgain(queue);
     CHECK(endsWith(alone));

@@ -36,6 +36,7 @@ void finishAtOnce(bool);                               // whether a job is done 
 void finish(size_t count);                             // the oldest unfinished jobs
 void fault(size_t count);                              // the same, as skipped
 void loseGpu();
+uint32_t makeEventPort(uint64_t initial = 0);          // a fake IOSurfaceSharedEvent Mach port name
 
 const Bo *find(uint64_t iova);                         // the memory there, unless it is gone
 const Bo *byHandle(uint64_t handle);

@@ -7,7 +7,7 @@
  * itself a timeline). A handle names one of them within one connection. A field documented as zero is refused when it is not. */
 /* What a program opens the driver with carries this version, and the kernel knows its own only: raised by every change of this file that a
  * program and a kernel built apart would not both understand. */
-enum { GpuAbiVersion = 2, GpuOpenType = 0x41330000 | GpuAbiVersion };
+enum { GpuAbiVersion = 3, GpuOpenType = 0x41330000 | GpuAbiVersion };
 enum { GpuWindowOpenType = 0x20 };                   /* IOKit's, of its IOAccelSurface functions: GpuWindows.cpp */
 
 enum GpuMethod {               /* input -> output */
@@ -16,11 +16,11 @@ enum GpuMethod {               /* input -> output */
     GpuMethodBoState,          /* GpuBoState -> GpuBoState, the state it was in */
     GpuMethodQueueCreate,      /* none -> GpuQueueCreated */
     GpuMethodEventCreate,      /* GpuEventCreate -> GpuEventCreated */
-    GpuMethodEventExport,      /* GpuHandle -> GpuPort */
     GpuMethodEventSignal,      /* GpuPoint -> none */
     GpuMethodSubmit,           /* GpuSubmit and its arrays -> GpuSubmitted */
     GpuMethodWait,             /* GpuWait and its points -> none; Success, Timeout (also early, when a signal interrupts the thread), or
-                                * Aborted when the connection closes or the GPU is lost */
+                                * Aborted when the connection closes or the GPU is lost. BadArgument for an Event made from a port:
+                                * IOSurface has the waits for those */
     GpuMethodClose,            /* GpuHandle -> none */
     GpuMethodWindow,           /* GpuWindow -> GpuWindow, NotFound without one of that id */
     GpuMethodWindowImage,      /* GpuWindowImage -> GpuWindowImage, NotReady when the window has another size by now */
@@ -30,7 +30,6 @@ enum GpuMethod {               /* input -> output */
 enum { GpuMaxInput = 4096 };   /* what IOKit copies inline */
 
 struct GpuHandle { uint64_t handle; };
-struct GpuPort { uint32_t name, zero; };             /* a Mach send right in the caller's task */
 struct GpuPoint { uint64_t handle, value; };         /* of an Event or a Queue: reached once its value is at least this */
 
 /* Mapped read only into the task at open: everything a client polls. */
@@ -87,7 +86,7 @@ struct GpuBoState { uint64_t handle; uint32_t state, zero; };
  * queue did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
 struct GpuQueueCreated { uint64_t handle; uint32_t value_slot, fault_slot; };
 
-struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an event exported by another task, and initial zero; or zero */
+struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an IOSurfaceSharedEvent in the caller's task, and initial zero; or zero */
 struct GpuEventCreated { uint64_t handle; uint32_t value_slot, zero; };
 
 /* Followed by GpuIb[ibs], GpuSurfaceUse[surfaces], GpuPoint[waits], GpuPoint[signals]; the input is exactly that long. The job runs in

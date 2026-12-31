@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <time.h>
 
 namespace fake {
@@ -26,6 +27,7 @@ static std::condition_variable changed;
 static std::map<uint64_t, Bo> bos;                     // by address
 static std::map<uint64_t, uint32_t> timelines;         // handle to slot
 static std::map<uint32_t, uint32_t> ports;             // name to slot
+static std::set<uint64_t> shared;                      // the handles of events made from a port
 static uint64_t nextHandle = 0x100000001, nextAddress = 0x7f0000000;
 static uint32_t nextSlot = 1;
 static bool atOnce = true;
@@ -89,6 +91,15 @@ void finishAtOnce(bool on) { std::lock_guard lock(mutex); atOnce = on; }
 void finish(size_t count) { std::lock_guard lock(mutex); end(count, false); }
 void fault(size_t count) { std::lock_guard lock(mutex); end(count, true); }
 void loseGpu() { std::lock_guard lock(mutex); __atomic_store_n(&page.lost, 1, __ATOMIC_RELEASE); changed.notify_all(); }
+
+uint32_t makeEventPort(uint64_t initial) {
+    std::lock_guard lock(mutex);
+    const uint32_t slot = nextSlot++;
+    page.slots[slot] = initial;
+    const uint32_t name = uint32_t(0x1000 + ports.size());
+    ports[name] = slot;
+    return name;
+}
 
 const Bo *find(uint64_t iova) {
     auto next = bos.upper_bound(iova);
@@ -195,6 +206,8 @@ static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
 
 // Never waits for long, as if signals kept interrupting the thread.
 static kern_return_t wait(std::unique_lock<std::mutex> &lock, const GpuWait &in, const GpuPoint *points) {
+    if (std::any_of(points, points + in.count, [](const GpuPoint &point) { return shared.count(point.handle); }))
+        return kIOReturnBadArgument;
     auto done = [&] {
         const size_t count = std::count_if(points, points + in.count, reached);
         return count == in.count || (count && in.flags & GpuWaitAny);
@@ -235,21 +248,17 @@ static kern_return_t call(uint32_t method, const char *in, size_t inBytes, void 
         return KERN_SUCCESS;
     case GpuMethodEventCreate: {
         const auto &event = *reinterpret_cast<const GpuEventCreate *>(in);
-        if (event.port && !ports.count(event.port))
+        if (event.zero || (event.port && (event.initial || !ports.count(event.port))))
             return kIOReturnBadArgument;
         const uint32_t slot = event.port ? ports[event.port] : nextSlot++;
         if (!event.port)
             page.slots[slot] = event.initial;
+        else
+            shared.insert(nextHandle);
         *static_cast<GpuEventCreated *>(out) = {nextHandle, slot};
         timelines[nextHandle++] = slot;
         return KERN_SUCCESS;
     }
-    case GpuMethodEventExport:
-        if (!timelines.count(handle))
-            return kIOReturnBadArgument;
-        *static_cast<GpuPort *>(out) = {uint32_t(0x1000 + ports.size())};
-        ports[static_cast<GpuPort *>(out)->name] = timelines[handle];
-        return KERN_SUCCESS;
     case GpuMethodEventSignal:
         if (!timelines.count(handle))
             return kIOReturnBadArgument;

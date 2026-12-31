@@ -4,12 +4,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface AdrenoEvent : _MTLObjectWithLabel <MTLSharedEvent> {
+@interface AdrenoEvent : _MTLSharedEvent {
 @public
     adreno::Event *_event;
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device;
-- (nullable instancetype)initWithDevice:(AdrenoDevice *)device port:(mach_port_t)port label:(nullable NSString *)label;
+- (nullable instancetype)initWithDevice:(AdrenoDevice *)device handle:(nullable MTLSharedEventHandle *)handle;
+- (nullable instancetype)initWithDevice:(AdrenoDevice *)device port:(mach_port_t)port;
 @end
 
 // Orders the encoders of one queue. Work of an earlier command buffer is done with its memory before the next begins, so a fence only

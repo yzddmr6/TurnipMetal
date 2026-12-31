@@ -5,6 +5,8 @@
 #include "GpuMachine.h"
 #include "GpuSurfaceCache.h"
 #include "IOSurfaceModel.h"
+#include <functional>
+#include <utility>
 
 bool GpuCpuPagesFit() {return true;}
 IOReturn GpuCacheMaintain(void *,size_t,GpuCacheOperation) {return kIOReturnSuccess;}
@@ -37,12 +39,47 @@ class Rig : public Machine {
         GpuRun run{};
         CHECK(current()->device.waitSurface(watch,GpuNow(),&run)==kIOReturnTimeout);
     }
+    struct HostAccelerator final:OSObject {
+        std::atomic<int> refs{1};
+        void retain() override {++refs;}
+        void release() override
+        {
+            if(refs.fetch_sub(1)<=0) {
+                std::puts("panic: accelerator over-released");
+                std::_Exit(1);
+            }
+        }
+    };
+    inline static void *(*event_look_)(void *,uint32_t,uint64_t *);
+    inline static uint64_t (*event_val_)(const void *);
+    inline static void (*event_sig_)(void *,uint64_t);
+    inline static IOReturn (*event_not_)(void *,uint64_t);
+    inline static void (*event_rel_)(void *);
+    static void checkUnlocked()
+    {
+        if(current()->device.holdsCoreLock()) {
+            std::puts("panic: IOSurfaceSharedEvent called with a core lock held");
+            std::_Exit(1);
+        }
+    }
+    static void *eventLook(void *task,uint32_t port,uint64_t *value) {checkUnlocked();return event_look_(task,port,value);}
+    static uint64_t eventVal(const void *e) {checkUnlocked();return event_val_(e);}
+    static void eventSig(void *e,uint64_t v)
+    {
+        checkUnlocked();
+        event_sig_(e,v);
+        if(auto then=std::exchange(in_signal,nullptr))then();
+    }
+    static IOReturn eventNot(void *e,uint64_t v) {checkUnlocked();return event_not_(e,v);}
+    static void eventRel(void *e) {checkUnlocked();event_rel_(e);}
     static IOMemoryMap *map(IOMemoryDescriptor *memory,void *,bool,uint64_t *address)
     {
         *address=reinterpret_cast<uint64_t>(memory->pages->bytes);
         return new IOMemoryMap(memory);
     }
 public:
+    inline static std::function<void()> in_signal;     /* happens once, when a shared event has just been signalled */
+    HostAccelerator accelerator;
     bool down=false,polled=false;
     int ring_failures=0,pages_done=0;
     unsigned placed=0;                                 /* times the governor heard of work */
@@ -54,6 +91,8 @@ public:
     {
         current()=this;
         surfaces().clear();
+        IOSurfaceSharedEvent::ports().clear();
+        IOSurfaceSharedEventListener::singleton().fail_notify=false;
         restart();
         GpuDeviceConfig config{};
         config.rings=&rings;config.space=&space;config.output_bits=36;config.render_reserve=reserve;
@@ -62,17 +101,43 @@ public:
             [](void *c) {return self(c)->polled;},[](void *c) {++self(c)->ring_failures;},
             [](const char *line) {current()->lines.push_back(line);}};
         config.services={look,nullptr,nullptr,nullptr,map,[](IOMemoryMap *m) {delete m;},
-            [](void *page) {std::free(page);++current()->pages_done;}};
-        GpuSurfaceCachesStart(&device,this,&config.services);
+            [](void *page) {std::free(page);++current()->pages_done;},nullptr,nullptr,nullptr,nullptr,nullptr};
+        CHECK(GpuSurfaceCachesStart(&device,&accelerator,&config.services));
         mark_=config.services.surface_written;config.services.surface_written=written;
+        event_look_=config.services.event;config.services.event=eventLook;
+        event_val_=config.services.event_value;config.services.event_value=eventVal;
+        event_sig_=config.services.event_signal;config.services.event_signal=eventSig;
+        event_not_=config.services.event_notify;config.services.event_notify=eventNot;
+        event_rel_=config.services.event_done;config.services.event_done=eventRel;
         CHECK(!device.start(config));
     }
 
-    ~Rig() {rings.stop();while(HostRunCalls(true)) {}}   /* no call comes later */
+    ~Rig()
+    {
+        rings.stop();
+        for(;;) {
+            IOSurfaceSharedEventListener::singleton().drain();
+            if(!HostRunCalls(true))break;
+        }
+        IOSurfaceSharedEventListener::singleton().drain();
+        for(auto &[port,e]:IOSurfaceSharedEvent::ports()) {
+            e->discardPending();
+            CHECK(e->references==1);
+        }
+        IOSurfaceSharedEvent::ports().clear();
+        CHECK(accelerator.refs==1);
+    }
 
     /* The fence interrupt, its thread and the calls it kicks. */
     void interrupt() {device.completed();device.retired();settle();}
-    void settle() {while(HostRunCalls(false)) {}}
+    void settle()
+    {
+        for(;;) {
+            IOSurfaceSharedEventListener::singleton().drain();
+            if(!HostRunCalls(false))break;
+        }
+        IOSurfaceSharedEventListener::singleton().drain();
+    }
     void run() {for(settle();step();)interrupt();}
     void ticks(unsigned n) {while(n--) {device.tick();settle();}}
     /* The system is short of memory until every surface that no job names has given its pages back. */
@@ -104,6 +169,12 @@ public:
         auto pages=std::make_shared<Pages>((offset+bytes+Page-1)/Page*Page);
         auto &made=surfaces()[id];
         made=std::make_unique<IOSurface>(new IOMemoryDescriptor(std::move(pages),kIODirectionInOut),offset,bytes,std::move(visible));
+        return made.get();
+    }
+    static IOSurfaceSharedEvent *sharedEvent(uint32_t port,std::set<void *> visible,uint64_t initial=0)
+    {
+        auto &made=IOSurfaceSharedEvent::ports()[port];
+        made=std::make_unique<IOSurfaceSharedEvent>(std::move(visible),initial);
         return made.get();
     }
 };
@@ -151,10 +222,20 @@ struct Client {
         return {b.iova,16,tag&Rig::Continued?0:uint32_t(GpuIbBegins)};
     }
     GpuQueueCreated queue() {GpuQueueCreated q{};CHECK(!rig.device.createQueue(c,&q));return q;}
-    GpuEventCreated event(uint64_t initial=0,GpuTimeline *shared=nullptr)
+    GpuEventCreated event(uint64_t initial=0)
     {
         GpuEventCreated e{};
-        CHECK(!rig.device.createEvent(c,shared,initial,&e));
+        CHECK(!rig.device.createEvent(c,&task,0,initial,&e));
+        return e;
+    }
+    IOReturn createEvent(uint32_t port,uint64_t initial,GpuEventCreated *out)
+    {
+        return rig.device.createEvent(c,&task,port,initial,out);
+    }
+    GpuEventCreated importEvent(uint32_t port)
+    {
+        GpuEventCreated e{};
+        CHECK(!createEvent(port,0,&e));
         return e;
     }
     struct Job {

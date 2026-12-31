@@ -529,7 +529,8 @@ static void promises()
     Rig::surface(2,Page,{&app.task,&server.task});
     const auto app1=app.import(1),app2=app.import(2),server1=server.import(1);
     const auto q=app.queue(),other=app.queue(),sq=server.queue();
-    const auto gate=app.event(),next=app.event();
+    IOSurfaceSharedEvent *next_se=Rig::sharedEvent(1,{&app.task,&server.task});
+    const auto gate=app.event(),next=app.importEvent(1);
     const std::vector<GpuSurfaceUse> writes={{app1.handle,GpuSurfaceWrite,0}};
     app.submit(q.handle,{{app.ib(1)},writes,{{gate.handle,1}}});
     server.submit(sq.handle,{{server.ib(2)},{{server1.handle,GpuSurfaceRead,0}}});
@@ -556,15 +557,13 @@ static void promises()
     rig.run();
     CHECK((rig.ran==Tags{2,3,1,7,4,6,8,5}));
     /* A program dies with such jobs, and another one waits for their events. */
-    GpuTimeline *port=rig.device.copyEvent(app.c,next.handle);
-    const auto theirs=server.event(0,port);
-    port->release();
+    const auto theirs=server.importEvent(1);
     app.submit(q.handle,{{app.ib(9)},writes,{{gate.handle,3}},{{next.handle,2}}});
     app.submit(q.handle,{{app.ib(10)},writes,{{gate.handle,4}},{{next.handle,3}}});
     server.submit(sq.handle,{{server.ib(11)},{},{{theirs.handle,3}}});
     app.quit();
     rig.run();
-    CHECK(rig.ran.size()==9 && rig.ran.back()==11 && server.slot(theirs.value_slot)==3);
+    CHECK(rig.ran.size()==9 && rig.ran.back()==11 && server.slot(theirs.value_slot)==3 && next_se->completedValue()==3);
 }
 
 static void zeros()
@@ -870,47 +869,265 @@ static void polledFence()
 {
     Rig rig;
     Client a(rig),b(rig);
-    const auto mine=a.event();
-    GpuTimeline *port=rig.device.copyEvent(a.c,mine.handle);
-    const auto theirs=b.event(0,port);
-    port->release();
-    const auto q=b.queue();
-    a.submit(a.queue().handle,{{a.ib(1)},{},{},{{mine.handle,1}}});
-    CHECK(rig.step() && !b.slot(theirs.value_slot));
-    b.submit(q.handle,{{b.ib(2)},{},{{theirs.handle,1}}});
-    CHECK(b.slot(theirs.value_slot)==1 && !rig.onRing());
+    Rig::surface(1,Page,{&a.task,&b.task});
+    const auto in_a=a.import(1),in_b=b.import(1);
+    rig.settle();
+    const auto aq=a.queue(),bq=b.queue();
+    a.submit(aq.handle,{{a.ib(1)},{{in_a.handle,GpuSurfaceWrite,0}}});
+    CHECK(rig.step() && !a.slot(aq.value_slot));
+    b.submit(bq.handle,{{b.ib(2)},{{in_b.handle,GpuSurfaceRead,0}}});
+    CHECK(a.slot(aq.value_slot)==1 && !rig.onRing());
     rig.device.tick();
     rig.run();
-    CHECK((rig.ran==Tags{1,2}) && b.slot(q.value_slot)==1);
+    CHECK((rig.ran==Tags{1,2}) && b.slot(bq.value_slot)==1);
+    /* Same when the fence belongs to a deferred IOSurfaceSharedEvent signal. */
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(1,{&a.task,&b.task});
+    const auto mine=a.importEvent(1),theirs=b.importEvent(1);
+    a.submit(aq.handle,{{a.ib(3)},{},{},{{mine.handle,1}}});
+    CHECK(rig.step() && !b.slot(theirs.value_slot) && !se->completedValue());
+    b.submit(bq.handle,{{b.ib(4)},{},{{theirs.handle,1}}});
+    CHECK(!b.slot(theirs.value_slot) && !rig.onRing());
+    rig.device.tick();
+    rig.run();
+    CHECK((rig.ran==Tags{1,2,3,4}) && b.slot(bq.value_slot)==2 && b.slot(theirs.value_slot)==1 && se->completedValue()==1);
 }
 
 static void sharedEvents()
 {
     Rig rig;
-    Client a(rig,"a"),b(rig,"b");
-    const auto mine=a.event(4);
-    GpuTimeline *port=rig.device.copyEvent(a.c,mine.handle);
-    CHECK(port && !rig.device.copyEvent(b.c,mine.handle+(UINT64_C(1)<<32)) && !rig.device.copyEvent(a.c,a.queue().handle));
-    const auto theirs=b.event(0,port);
-    port->release();
-    CHECK(b.slot(theirs.value_slot)==4);
+    Client a(rig,"a"),b(rig,"b"),c(rig,"c");
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(10,{&a.task,&b.task},4);
+    GpuEventCreated bad{};
+    CHECK(a.createEvent(10,1,&bad)==kIOReturnBadArgument);
+    CHECK(a.createEvent(99,0,&bad)==kIOReturnBadArgument);
+    CHECK(c.createEvent(10,0,&bad)==kIOReturnBadArgument);
+    const auto mine=a.importEvent(10);
+    const auto theirs=b.importEvent(10);
+    CHECK(a.slot(mine.value_slot)==4 && b.slot(theirs.value_slot)==4 && se->references==2);
     const auto q=b.queue();
     b.submit(q.handle,{{b.ib(1)},{},{{theirs.handle,5}}});
     CHECK(!rig.step());
     CHECK(!rig.device.signal(a.c,{mine.handle,5}));
+    CHECK(se->completedValue()==5);
     rig.run();
     CHECK(rig.ran==Tags{1} && b.slot(theirs.value_slot)==5);
     /* A program may open it as often as it likes; each handle ends for itself. */
     std::vector<GpuEventCreated> many;
-    port=rig.device.copyEvent(a.c,mine.handle);
-    for(int i=0;i<5000;++i)many.push_back(b.event(0,port));
-    port->release();
+    for(int i=0;i<5000;++i)many.push_back(b.importEvent(10));
+    CHECK(se->references==2);                          /* all handles share one GpuTimeline */
     for(const auto &e:many) {CHECK(b.slot(e.value_slot)==5);CHECK(!rig.device.closeHandle(b.c,e.handle));}
-    CHECK(b.slot(theirs.value_slot)==5 && b.wait({{theirs.handle,6}},now())==kIOReturnTimeout);
+    CHECK(b.slot(theirs.value_slot)==5 && b.wait({{theirs.handle,5}},now())==kIOReturnBadArgument);   /* IOSurface has the waits for it */
     a.quit();                                          /* the event lives on in b */
+    CHECK(se->references==2);                          /* test + GpuTimeline */
+    /* GPU signals IOSurfaceSharedEvent before queue completion publishes, including cross-queue work behind it on the same ring. */
+    const auto q2=b.queue();
     b.submit(q.handle,{{b.ib(2)},{},{},{{theirs.handle,6}}});
+    b.submit(q2.handle,{{b.ib(3)},{},{{theirs.handle,6}}});
+    CHECK(rig.step() && rig.step());
+    rig.device.completed();
+    CHECK(b.slot(q.value_slot)==1 && b.slot(q2.value_slot)==0 && se->completedValue()==5);   /* deferred until retired() signals se */
+    rig.device.retired();
+    rig.settle();
+    CHECK(se->completedValue()==6 && se->references==2 && b.slot(q.value_slot)==2 && b.slot(q2.value_slot)==1 && b.slot(theirs.value_slot)==6);
+    /* Duplicate import observes an external advance immediately and unblocks waiting jobs. */
+    b.submit(q.handle,{{b.ib(4)},{},{{theirs.handle,8}}});
+    CHECK(!rig.step());
+    se->signal(8);
+    const auto dup=b.importEvent(10);
+    CHECK(b.slot(dup.value_slot)==8);
     rig.run();
-    CHECK(b.slot(theirs.value_slot)==6);
+    CHECK(rig.ran.back()==4);
+    /* Closing the last handle releases IOSurfaceSharedEvent immediately without waiting for sweeper_. */
+    CHECK(!rig.device.closeHandle(b.c,theirs.handle) && !rig.device.closeHandle(b.c,dup.handle));
+    rig.settle();
+    CHECK(se->references==1);
+}
+
+static void sharedEventWaits()
+{
+    Rig rig;
+    Client a(rig,"a");
+    const auto q1=a.queue(),q2=a.queue();
+    IOSurfaceSharedEvent *se1=Rig::sharedEvent(1,{&a.task}),*se2=Rig::sharedEvent(2,{&a.task});
+    const auto e1=a.importEvent(1),e2=a.importEvent(2);
+    /* Out-of-order waits (10 then 5): lower target re-arms; partial wake releases 5 and re-arms 10. */
+    a.submit(q1.handle,{{a.ib(10)},{},{{e1.handle,10}}});
+    a.submit(q2.handle,{{a.ib(5)},{},{{e1.handle,5}}});
+    CHECK(!rig.step());
+    se1->signal(5);
+    rig.run();
+    CHECK(rig.ran==Tags{5} && a.slot(e1.value_slot)==5);
+    se1->signal(10);
+    rig.run();
+    CHECK((rig.ran==Tags{5,10}) && a.slot(e1.value_slot)==10);
+
+    /* Deduplicated ascending waits (15 then 20): 20 does not arm until 15 fires. */
+    const unsigned before=se1->notify_calls.load();
+    a.submit(q1.handle,{{a.ib(15)},{},{{e1.handle,15}}});
+    a.submit(q2.handle,{{a.ib(20)},{},{{e1.handle,20}}});
+    CHECK(se1->notify_calls.load()==before+1);
+    se1->signal(15);
+    rig.run();
+    CHECK((rig.ran==Tags{5,10,15}) && se1->notify_calls.load()==before+2);
+    se1->signal(20);
+    rig.run();
+    CHECK((rig.ran==Tags{5,10,15,20}));
+
+    /* Multi-event wait chain (se1 -> se2): waking se1 arms se2 cleanly. */
+    a.submit(q1.handle,{{a.ib(30)},{},{{e1.handle,25},{e2.handle,3}}});
+    se1->signal(25);
+    rig.run();
+    CHECK(rig.ran.back()==20);                         /* still held on se2 */
+    se2->signal(3);
+    rig.run();
+    CHECK(rig.ran.back()==30);
+
+    /* Fast-path already-reached external signal on an asleep GPU wakes asynchronously without blocking submit(). */
+    IOSurfaceSharedEvent *se3=Rig::sharedEvent(3,{&a.task});
+    const auto e3=a.importEvent(3);
+    se3->signal(4);
+    rig.asleep=true;
+    a.submit(q1.handle,{{a.ib(31)},{},{{e3.handle,4}}});
+    CHECK(rig.asleep && !rig.onRing());
+    rig.run();
+    CHECK(!rig.asleep && rig.ran.back()==31);
+    /* Nor does the thread that IOSurface's events come on wait for the GPU to wake. */
+    a.submit(q1.handle,{{a.ib(32)},{},{{e3.handle,5}}});
+    rig.settle();
+    rig.asleep=true;
+    se3->signal(5);
+    IOSurfaceSharedEventListener::singleton().drain();
+    CHECK(rig.asleep && !rig.onRing());
+    rig.run();
+    CHECK(!rig.asleep && rig.ran.back()==32);
+
+    /* Over 8 concurrent downstream arms (exercises dynamic Arms growth) + iterative already-reached chain. */
+    std::vector<IOSurfaceSharedEvent *> many_se;
+    std::vector<GpuEventCreated> many_ev;
+    const auto gate=a.event();
+    for(uint32_t i=0;i<12;++i) {
+        many_se.push_back(Rig::sharedEvent(100+i,{&a.task}));
+        many_ev.push_back(a.importEvent(100+i));
+        a.submit(a.queue().handle,{{a.ib(100+i)},{},{{gate.handle,1},{many_ev[i].handle,1}}});
+    }
+    CHECK(!rig.device.signal(a.c,{gate.handle,1}));
+    CHECK(!rig.step());
+    for(IOSurfaceSharedEvent *one:many_se)one->signal(1);
+    rig.run();
+    CHECK(rig.ran.size()==19);
+
+    /* notifyListener failure resets armed so that a later job can arm it again. */
+    IOSurfaceSharedEvent *se5=Rig::sharedEvent(5,{&a.task});
+    const auto e5=a.importEvent(5);
+    IOSurfaceSharedEventListener::singleton().fail_notify=true;
+    a.submit(q1.handle,{{a.ib(40)},{},{{e5.handle,2}}});
+    CHECK(se5->pendingCount()==0);
+    IOSurfaceSharedEventListener::singleton().fail_notify=false;
+    a.submit(q2.handle,{{a.ib(41)},{},{{e5.handle,2}}});
+    CHECK(se5->pendingCount()==1);
+    se5->signal(2);
+    rig.run();
+    CHECK(rig.ran.size()==21);
+}
+
+/* A job that signals an IOSurfaceSharedEvent has ended well, and a recovery comes before that is published: it is not one of those skipped. */
+static void recoveryBeforePublication()
+{
+    {
+        Rig rig;
+        Client a(rig);
+        Rig::sharedEvent(1,{&a.task});
+        const auto e=a.importEvent(1);
+        const auto q=a.queue();
+        a.submit(q.handle,{{a.ib(1)},{},{},{{e.handle,1}}});
+        a.submit(q.handle,{{a.ib(2)}});
+        rig.hang_at=2;
+        rig.settle();
+        CHECK(rig.step());
+        Rig::in_signal=[&] {
+            uint32_t replayed=0;
+            rig.device.halt(true);
+            rig.wipe();
+            CHECK(rig.device.rewind(true,&replayed)==1);
+        };
+        rig.device.completed();
+        rig.device.retired();
+        CHECK(!Rig::in_signal && a.slot(q.value_slot)>=1 && a.slot(q.fault_slot)!=1);
+        rig.restart();
+        rig.device.halt(false);
+        rig.device.retired();
+        rig.run();
+        CHECK(a.slot(q.value_slot)==2 && a.slot(q.fault_slot)==2);
+    }
+    /* A program that is revoked loses what its other queues have not run, and nothing else. */
+    Rig rig;
+    Client a(rig);
+    Rig::sharedEvent(1,{&a.task});
+    const auto e=a.importEvent(1);
+    const auto good=a.queue();
+    rig.hang_at=2;
+    for(unsigned i=1;i<=GpuConnection::MaxHangs;++i) {
+        const auto bad=a.queue();
+        a.submit(good.handle,{{a.ib(1)},{},{},{{e.handle,i}}});
+        a.submit(bad.handle,{{a.ib(2)}});
+        rig.settle();
+        CHECK(rig.step());
+        rig.recover(true);
+        rig.run();
+        CHECK(a.slot(good.value_slot)==i && !a.slot(good.fault_slot));
+    }
+}
+
+/* IOSurface's waits end with the GPU: what its jobs were to signal is signalled. */
+static void lostWithPromises()
+{
+    Rig rig;
+    Client a(rig);
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(1,{&a.task}),*idle=Rig::sharedEvent(2,{&a.task},4);
+    const auto e=a.importEvent(1);
+    a.importEvent(2);
+    const auto q=a.queue();
+    a.submit(q.handle,{{a.ib(1)},{},{},{{e.handle,1}}});
+    a.submit(q.handle,{{a.ib(2)},{},{},{{e.handle,7}}});
+    /* Not in the line: it waits for the CPU. */
+    IOSurfaceSharedEvent *go=Rig::sharedEvent(3,{&a.task}),*answer=Rig::sharedEvent(4,{&a.task});
+    const auto g=a.importEvent(3),w=a.importEvent(4);
+    a.submit(a.queue().handle,{{a.ib(3)},{},{{g.handle,1}},{{w.handle,3}}});
+    rig.device.halt(true);
+    rig.device.lose();
+    CHECK(se->completedValue()==7 && idle->completedValue()==4 && !idle->signal_calls);
+    CHECK(answer->completedValue()==3 && !go->completedValue());
+    CHECK(!rig.device.signal(a.c,{g.handle,1}));
+    rig.settle();
+    rig.device.halt(false);                            /* or the jobs would keep the event beyond the test */
+    rig.run();
+}
+
+static void sharedEventAbandoned()
+{
+    Rig rig;
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(77,{});
+    {
+        Client a(rig,"a");
+        se->visible.insert(&a.task);
+        const auto e=a.importEvent(77);
+        const auto q=a.queue();
+        a.submit(q.handle,{{a.ib(1)},{},{{e.handle,100}}});
+        CHECK(se->pendingCount()==1 && se->references==3);   /* test + GpuTimeline + pending notifyListener */
+        a.quit();
+        rig.run();
+    }
+    /* GpuTimeline is gone immediately (no reference cycle); only test + IOSurface pending notify retain se. */
+    CHECK(se->references==2 && rig.accelerator.refs==2);
+    /* Late signal arrives after GpuTimeline was destroyed: safely ignored and drops the pending notify ref. */
+    se->signal(100);
+    rig.settle();
+    CHECK(se->references==1 && rig.accelerator.refs==1);
+    /* Re-importing the same IOSurfaceSharedEvent afterwards sees 100 and works cleanly. */
+    Client b(rig,"b");
+    se->visible.insert(&b.task);
+    const auto e2=b.importEvent(77);
+    CHECK(b.slot(e2.value_slot)==100);
 }
 
 static void dying()
@@ -918,11 +1135,10 @@ static void dying()
     Rig rig;
     Client a(rig,"a"),b(rig,"b");
     Rig::surface(1,Page,{&a.task,&b.task});
+    IOSurfaceSharedEvent *se=Rig::sharedEvent(2,{&a.task,&b.task});
     const auto in_a=a.import(1),in_b=b.import(1);
-    const auto never=a.event(),shared=a.event();
-    GpuTimeline *port=rig.device.copyEvent(a.c,shared.handle);
-    const auto theirs=b.event(0,port);
-    port->release();
+    const auto never=a.event(),shared=a.importEvent(2);
+    const auto theirs=b.importEvent(2);
     const auto q=a.queue();
     a.submit(q.handle,{{a.ib(1)}});
     a.submit(q.handle,{{a.ib(2)},{{in_a.handle,GpuSurfaceWrite,0}},{{never.handle,1}},{{shared.handle,8}}});
@@ -930,7 +1146,7 @@ static void dying()
     /* a goes, and with it whoever would have signalled: nobody is left waiting for it. */
     a.quit();
     rig.run();
-    CHECK((rig.ran==Tags{1,3}) && b.slot(theirs.value_slot)==8 && rig.faults.empty());
+    CHECK((rig.ran==Tags{1,3}) && b.slot(theirs.value_slot)==8 && se->completedValue()==8 && rig.faults.empty());
 }
 
 /* A writer hangs. Its reader is on the same connection, but in a different queue. */
@@ -1030,7 +1246,8 @@ static void recovery()
     Rig::surface(1,Page,{&bad.task,&good.task});
     const auto in_bad=bad.import(1),in_good=good.import(1);
     const auto bq=bad.queue(),gq=good.queue();
-    const auto flag=bad.event();
+    IOSurfaceSharedEvent *flag_se=Rig::sharedEvent(3,{&bad.task});
+    const auto flag=bad.importEvent(3);
     good.submit(gq.handle,{{good.ib(1)}});
     bad.submit(bq.handle,{{bad.ib(2)},{{in_bad.handle,GpuSurfaceWrite,0}},{},{{flag.handle,1}}});
     good.submit(gq.handle,{{good.ib(3)},{{in_good.handle,GpuSurfaceRead,0}}});
@@ -1043,7 +1260,7 @@ static void recovery()
     CHECK(rig.ran==Tags{1} && rig.onRing()>1);
     rig.recover(true);
     /* The guilty job says so before it counts as done, and signals. */
-    CHECK(bad.slot(bq.fault_slot)==1 && bad.slot(bq.value_slot)==1 && bad.slot(flag.value_slot)==1);
+    CHECK(bad.slot(bq.fault_slot)==1 && bad.slot(bq.value_slot)==1 && bad.slot(flag.value_slot)==1 && flag_se->completedValue()==1);
     rig.run();
     /* The rest of its queue goes the same way. The other queue still waits. */
     CHECK((rig.ran==Tags{1,3,5}));
@@ -1062,7 +1279,7 @@ static void recovery()
         rig.run();
     }
     /* Revocation releases even the other queue's held job, and bars every queue. */
-    CHECK(bad.slot(bad_other.value_slot)==1 && bad.slot(bad_other.fault_slot)==1 && bad.slot(flag.value_slot)==2);
+    CHECK(bad.slot(bad_other.value_slot)==1 && bad.slot(bad_other.fault_slot)==1 && bad.slot(flag.value_slot)==2 && flag_se->completedValue()==2);
     CHECK(bad.submit(bq.handle,{{bad.ib(7)}},&refused)==kIOReturnNotPermitted);
     CHECK(bad.submit(bad_other.handle,{{bad.ib(7)}},&refused)==kIOReturnNotPermitted);
     good.submit(gq.handle,{{}});
@@ -1308,7 +1525,7 @@ int main()
     memory();closing();imports();budget();idleOrder();youngerThanAWait();purgeable();purgeRace();closedInTheSweep();surfaces();surfacePages();
     besideALargeSurface();idleSurfaces();renderServerFirst();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
-    waiting();polledFence();sharedEvents();dying();
+    waiting();polledFence();sharedEvents();sharedEventWaits();recoveryBeforePublication();lostWithPromises();sharedEventAbandoned();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");

@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "../Gpu.h"
 #import "../SharedEventPort.h"
+#import <IOSurface/IOSurface.h>
+#include <dlfcn.h>
+#include <thread>
+
+@interface NSObject (IOSurfaceSharedEventTest)
+- (nullable instancetype)initWithSharedEvent:(id)event waitValue:(uint64_t)value isWrite:(BOOL)isWrite;
+- (nullable id)IOSurfaceSharedEvent;
+- (mach_port_t)eventPort;
+- (nullable id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)machPort;
+@end
 
 CASE("event.between-queues") {
     // Two queues take turns through one event; each waits for a value nobody has signalled when it is committed.
@@ -140,4 +150,66 @@ CASE("event.between-processes") {
                 event.signaledValue);
     }
     partner.finish();
+}
+
+CASE("event.iosurface-transaction") {
+    // Metal 4 CAMetalDrawable::signalOnCommandQueue attaches a shared event to an IOSurface via IOSurfaceAppendTransaction.
+    Class transactionClass = NSClassFromString(@"IOSurfaceTransaction");
+    auto append = reinterpret_cast<Boolean (*)(IOSurfaceRef, id)>(dlsym(RTLD_DEFAULT, "IOSurfaceAppendTransaction"));
+    require(transactionClass && append, @"IOSurfaceTransaction or IOSurfaceAppendTransaction is unavailable");
+    NSDictionary *properties = @{
+        (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64,
+        (id)kIOSurfacePixelFormat: @(uint32_t('BGRA')), (id)kIOSurfaceBytesPerElement: @4,
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface, @"no surface");
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(event, @"no shared event");
+    id writeTransaction = [[transactionClass alloc] initWithSharedEvent:event waitValue:1 isWrite:YES];
+    id readTransaction = [[transactionClass alloc] initWithSharedEvent:event waitValue:1 isWrite:NO];
+    require(writeTransaction && readTransaction, @"no IOSurfaceTransaction");
+    expect(append(surface, writeTransaction), @"IOSurfaceAppendTransaction(isWrite:YES) rejected the shared event");
+    expect(append(surface, readTransaction), @"IOSurfaceAppendTransaction(isWrite:NO) rejected the shared event");
+    submit(^(id<MTLCommandBuffer> commands) { [commands encodeSignalEvent:event value:1]; });
+    expect([event waitUntilSignaledValue:1 timeoutMS:5000], @"the GPU signal never reached the shared event");
+    CFRelease(surface);
+}
+
+CASE("event.iosurface-shared-event") {
+    // A Metal shared event exposes its IOSurfaceSharedEvent, and a standalone IOSurfaceSharedEvent interoperates with GPU queues.
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(event, @"no shared event");
+    id surfaceEvent = [(id)event IOSurfaceSharedEvent];
+    require(surfaceEvent, @"shared event has no IOSurfaceSharedEvent");
+    expect([surfaceEvent eventPort] != MACH_PORT_NULL, @"IOSurfaceSharedEvent has no Mach port");
+    expect(![(id)device newSharedEventWithMachPort:MACH_PORT_NULL], @"MACH_PORT_NULL made a shared event");
+
+    Class sharedEventClass = NSClassFromString(@"IOSurfaceSharedEvent");
+    require(sharedEventClass, @"IOSurfaceSharedEvent class is unavailable");
+    id<MTLSharedEvent> standalone = [[sharedEventClass alloc] init];
+    require(standalone && [(id)standalone eventPort] != MACH_PORT_NULL, @"no standalone IOSurfaceSharedEvent");
+    id<MTLSharedEvent> imported = [(id)device newSharedEventWithMachPort:[(id)standalone eventPort]];
+    require(imported, @"newSharedEventWithMachPort: refused an IOSurfaceSharedEvent port");
+
+    id<MTLBuffer> word = buffer(4);
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    [commands encodeWaitForEvent:imported value:1];
+    multiplyAdd(commands, word, 0, 99);
+    [commands encodeSignalEvent:imported value:2];
+    [commands commit];
+    usleep(20000);
+    expect(*contents<uint32_t>(word) == 0, @"the GPU did not wait for the standalone IOSurfaceSharedEvent");
+    standalone.signaledValue = 1;
+    [commands waitUntilCompleted];
+    require(commands.status == MTLCommandBufferStatusCompleted, @"%@", commands.error);
+    expect(*contents<uint32_t>(word) == 99, @"the GPU wrote %u, not 99", *contents<uint32_t>(word));
+    expect(standalone.signaledValue == 2, @"after waitUntilCompleted, IOSurfaceSharedEvent is %llu, not 2", standalone.signaledValue);
+    expect([standalone waitUntilSignaledValue:2 timeoutMS:0], @"waitUntilSignaledValue:timeoutMS:0 missed the completed signal");
+
+    // So does what the CPU signals on the imported one.
+    bool heard = false;
+    std::thread waiter([&] { heard = [standalone waitUntilSignaledValue:3 timeoutMS:5000]; });
+    imported.signaledValue = 3;
+    waiter.join();
+    expect(heard && standalone.signaledValue == 3, @"after the CPU's signal of 3, IOSurfaceSharedEvent is %llu", standalone.signaledValue);
 }

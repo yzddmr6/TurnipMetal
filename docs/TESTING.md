@@ -21,7 +21,7 @@ tools/test driver/Hazards.h     # 只跑和这个文件有关的
 | `backend` | 用真正的 Mesa 在本机编出后端，配一个记录提交内容的假内核：检查命令流和内存的使用 |
 | `compiler` | 把 AIR 着色器交给编译器，由 Mesa 的软件 Vulkan 驱动执行，再比较计算结果 |
 | `driver-contract` | 拿编好的驱动对照系统 Metal.framework 的协议：必需的方法一个不缺，参数类型一致 |
-| `hazards`、`retirement`、`residency`、`notifications`、`pipeline-variants` | 各对应 `driver/` 里的一个头文件 |
+| `hazards`、`retirement`、`residency`、`pipeline-variants` | 各对应 `driver/` 里的一个头文件 |
 | `compare` | `metal-bench --compare` 怎样判断一行变好或变差 |
 | `conformance` | 一致性程序所用的参考值，以及它的着色器能否编译 |
 | `build-trees` | 换了工具链或 LLVM，`tools/build` 会从头编译 |

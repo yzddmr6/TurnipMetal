@@ -22,6 +22,8 @@ using IOByteCount=size_t;
 using addr64_t=uint64_t;
 using IODirection=unsigned;
 using task_t=void *;
+using thread_call_priority_t=unsigned;
+enum : thread_call_priority_t {THREAD_CALL_PRIORITY_KERNEL_HIGH=1};
 constexpr IOReturn ioReturn(unsigned code) {return IOReturn(0xe0000000u|code);}
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnNoMemory=ioReturn(0x2bd),kIOReturnNoResources=ioReturn(0x2be),kIOReturnNotPrivileged=ioReturn(0x2c1),
     kIOReturnBadArgument=ioReturn(0x2c2),kIOReturnUnsupported=ioReturn(0x2c7),kIOReturnIOError=ioReturn(0x2ca),kIOReturnBusy=ioReturn(0x2d5),
@@ -42,6 +44,7 @@ enum : size_t {Page=4096};
 
 class OSObject {
 public:
+    virtual void retain() {}
     virtual void release()=0;
 protected:
     ~OSObject()=default;

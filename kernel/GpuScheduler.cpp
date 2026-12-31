@@ -92,19 +92,32 @@ IOReturn GpuScheduler::place(bool *placed)
 }
 
 /* Under completion_, as end(). */
+static bool hasSharedSignal(GpuJob *job)
+{
+    for(unsigned i=0;i<job->signals;++i)if(job->signal()[i].timeline->shared_event)return true;
+    return false;
+}
+static void publishJob(GpuJob *job)
+{
+    GpuTimeline &queue=*job->queue;
+    if(job->run.done)queue.run=job->run;
+    if(job->skipped && queue.faults.slots)queue.faults.slots->store(queue.faults.slot,job->value);
+    queue.advance(job->value);
+    for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->advance(job->signal()[i].value);
+}
 void GpuScheduler::finish(GpuJob *job,unsigned ring)
 {
     if(rings_->used(ring)>used(job))__atomic_store_n(&job->owner->used,rings_->used(ring),__ATOMIC_RELAXED);
-    job->queue->run={job->seq,lanes_[ring].busy_since,GpuNow()};
+    job->run={job->seq,lanes_[ring].busy_since,GpuNow()};
     __atomic_fetch_sub(&lanes_[ring].jobs,1,__ATOMIC_RELAXED);
     end(job);
 }
 void GpuScheduler::end(GpuJob *job)
 {
-    GpuTimeline &queue=*job->queue;
-    if(job->skipped && queue.faults.slots)queue.faults.slots->store(queue.faults.slot,job->value);
-    queue.advance(job->value);
-    for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->advance(job->signal()[i].value);
+    if(deferred_ || hasSharedSignal(job)) {
+        job->deferred=true;
+        __atomic_store_n(&deferred_,deferred_+1,__ATOMIC_RELEASE);
+    } else publishJob(job);
     done_.add(job);
 }
 
@@ -158,6 +171,19 @@ GpuJob *GpuScheduler::takeDone()
 {
     GpuHeld held(completion_);
     return done_.take();
+}
+
+void GpuScheduler::publish(GpuJob *done)
+{
+    bool any=false;
+    for(GpuJob *job=done;job;job=job->next)any|=job->deferred;
+    if(!any)return;
+    GpuHeld held(completion_);
+    for(GpuJob *job=done;job;job=job->next)if(job->deferred) {
+        publishJob(job);
+        job->deferred=false;
+        __atomic_store_n(&deferred_,deferred_-1,__ATOMIC_RELEASE);
+    }
 }
 
 bool GpuScheduler::tick()

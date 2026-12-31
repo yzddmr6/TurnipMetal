@@ -16,7 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from objc_images import LinkedImage, SharedCache  # noqa: E402
 
-METAL, TOOLS = 'Metal.framework/Versions/A/Metal', 'MetalTools.framework/Versions/A/MetalTools'
+IOSURFACE, METAL, TOOLS = 'IOSurface.framework/Versions/A/IOSurface', 'Metal.framework/Versions/A/Metal', 'MetalTools.framework/Versions/A/MetalTools'
 
 # The driver's class, the class of Metal.framework it derives from, and the protocols it stands for, with a space between two.
 OBJECTS = {
@@ -44,7 +44,7 @@ OBJECTS = {
     'AdrenoDynamicLibrary': ('_MTLDynamicLibrary', 'MTLDynamicLibrary'),
     'AdrenoFunctionTable': ('_MTLResource', 'MTLVisibleFunctionTableSPI MTLIntersectionFunctionTableSPI'),
     'AdrenoArgumentEncoder': ('_MTLIndirectArgumentEncoder', 'MTLArgumentEncoder'),
-    'AdrenoEvent': ('_MTLObjectWithLabel', 'MTLSharedEventSPI'),
+    'AdrenoEvent': ('_MTLSharedEvent', 'MTLSharedEventSPI'),
     'AdrenoFence': ('_MTLFence', 'MTLFenceSPI'),
     'AdrenoCounterSampleBuffer': ('_MTLObjectWithLabel', 'MTLCounterSampleBuffer'),
     'AdrenoResidencySet': ('_MTLObjectWithLabel', 'MTLResidencySetSPI'),
@@ -138,7 +138,7 @@ class Contract:
         self.cache = cache
         metal = cache.image(METAL)
         self.protocols = {**cache.protocols(cache.image(TOOLS)), **cache.protocols(metal)}
-        self.classes = {name: (parent, methods) for name, parent, methods in cache.classes(metal)}
+        self.classes = {name: (parent, methods) for image in (IOSURFACE, METAL) for name, parent, methods in cache.classes(cache.image(image))}
 
     def ancestry(self, name):
         """A protocol and the ones it inherits, but NSObject's."""
@@ -159,7 +159,7 @@ class Contract:
         return required, {selector: encoding for selector, encoding in optional.items() if selector not in required}
 
     def base_methods(self, name):
-        """{selector: (encoding, implementation)} of a class and its ancestors in Metal.framework."""
+        """{selector: (encoding, implementation)} of a class and its ancestors in Metal.framework and IOSurface.framework."""
         found = {}
         while name in self.classes:
             parent, methods = self.classes[name]
