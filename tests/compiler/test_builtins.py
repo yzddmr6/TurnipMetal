@@ -1114,5 +1114,78 @@ declare i32 @air.quad_broadcast_first.s.i32(i32)'''
         self.assertEqual(([15] * 128, [n % 4 == 0 for n in range(128)], [values[n & ~3] for n in range(128)]), (running, first, broadcast))
 
 
+    @staticmethod
+    def ulp_error(got, want):
+        return 0.0 if got == want else abs(got - want) / 2.0 ** (max(math.frexp(want)[1], -125) - 24)
+
+    def test_constant_small_integer_powers(self):
+        """Constant small integer exponents (2..16) match IEEE signs, NaNs, and negative-base powr parity with fallback."""
+        xs = [-0.0, 0.0, -2.5, 2.5, 1.0, -1.0, 0.5, inf, -inf, nan]
+        body = '''%r0 = call float @air.pow.f32(float %x0, float 2.0)
+%r1 = call float @air.pow.f32(float %x0, float 3.0)
+%r2 = call float @air.pow.f32(float %x0, float 8.0)
+%r3 = call float @air.pow.f32(float %x0, float 15.0)
+%r4 = call float @air.fast_pow.f32(float %x0, float 8.0)
+%r5 = call float @air.powr.f32(float %x0, float 3.0)
+%r6 = call float @air.fast_powr.f32(float %x0, float 3.0)
+%r7 = call float @air.powr.f32(float %x0, float 17.0)
+%r8 = call float @air.fast_powr.f32(float %x0, float 17.0)
+%r9 = call float @air.powr.f32(float %x0, float 2.5)
+%r10 = call float @air.fast_powr.f32(float %x0, float 2.5)'''
+        decl = '''declare float @air.pow.f32(float, float)
+declare float @air.fast_pow.f32(float, float)
+declare float @air.powr.f32(float, float)
+declare float @air.fast_powr.f32(float, float)'''
+        got = self.evaluate(body, [F], [F] * 11, [xs], decl)
+        def bits(v): return air.pack(F, [single(v)])
+        for i, x in enumerate(xs):
+            for idx, n in ((0, 2), (1, 3), (2, 8), (3, 15), (4, 8)):
+                if math.isnan(x):
+                    self.assertTrue(math.isnan(got[idx][i]))
+                elif x == 0.0:
+                    want = math.copysign(0.0, x) if (n & 1) else 0.0
+                    self.assertEqual(bits(got[idx][i]), bits(want))
+                elif math.isinf(x):
+                    want = math.copysign(inf, x) if (n & 1) else inf
+                    self.assertEqual(bits(got[idx][i]), bits(want))
+                else:
+                    want = single(x ** n)
+                    self.assertLessEqual(self.ulp_error(got[idx][i], want), 8)
+            for idx, exp_val, max_ulp in ((5, 3.0, 4), (6, 3.0, 4), (7, 17.0, 16), (8, 17.0, 64), (9, 2.5, 16), (10, 2.5, 64)):
+                if math.isnan(x) or (x < 0.0):
+                    self.assertTrue(math.isnan(got[idx][i]), f'idx={idx} x={x} got={got[idx][i]}')
+                elif x == 0.0:
+                    self.assertEqual(bits(got[idx][i]), bits(0.0))
+                elif math.isinf(x):
+                    self.assertEqual(bits(got[idx][i]), bits(inf))
+                else:
+                    self.assertLessEqual(self.ulp_error(got[idx][i], single(x ** exp_val)), max_ulp)
+
+    def test_precise_wave_fast_slow_boundary(self):
+        """Precise sin/cos fast Cody-Waite (<4096), Payne-Hanek (>=4096/Inf/NaN), and vector mixed lanes."""
+        xs = [0.0, -0.0, 1.25, -3.5, 4095.5, 4096.0, 4096.5, -4095.5, -4096.5, inf, -inf, nan]
+        body = '''%r0 = call float @air.sin.f32(float %x0)
+%r1 = call float @air.cos.f32(float %x0)'''
+        decl = 'declare float @air.sin.f32(float)\ndeclare float @air.cos.f32(float)\n'
+        sins, coss = self.evaluate(body, [F], [F, F], [xs], decl)
+        for x, s, c in zip(xs, sins, coss):
+            if math.isnan(x) or math.isinf(x):
+                self.assertTrue(math.isnan(s) and math.isnan(c))
+            else:
+                self.assertLessEqual(self.ulp_error(s, single(math.sin(x))), 2.5)
+                self.assertLessEqual(self.ulp_error(c, single(math.cos(x))), 2.5)
+        mixed = [(1.0, 4095.5, 4096.5, nan), (-1.25, 0.0, 1e6, inf)]
+        vbody = '''%r0 = call <4 x float> @air.sin.v4f32(<4 x float> %x0)
+%r1 = call <4 x float> @air.cos.v4f32(<4 x float> %x0)'''
+        vdecl = 'declare <4 x float> @air.sin.v4f32(<4 x float>)\ndeclare <4 x float> @air.cos.v4f32(<4 x float>)\n'
+        vsins, vcoss = self.evaluate(vbody, [V4], [V4, V4], [mixed], vdecl)
+        for row, sr, cr in zip(mixed, vsins, vcoss):
+            for x, s, c in zip(row, sr, cr):
+                if math.isnan(x) or math.isinf(x):
+                    self.assertTrue(math.isnan(s) and math.isnan(c))
+                else:
+                    self.assertLessEqual(self.ulp_error(s, single(math.sin(x))), 2.5)
+                    self.assertLessEqual(self.ulp_error(c, single(math.cos(x))), 2.5)
+
 if __name__ == '__main__':
     unittest.main()

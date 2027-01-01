@@ -179,12 +179,45 @@ nir_def *sineOfHalfTurns(nir_builder *b, nir_def *x) {
 }
 nir_def *slope(nir_builder *b, const precise::Wave &wave) { return nir_fdiv(b, wave.sine, wave.cosine); }
 nir_def *cosineOfHalfTurns(nir_builder *b, nir_def *x) { return nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, withinTurn(b, x))), M_PI)); }
+// Small constant positive integer powers (2..16) via binary exponentiation avoid SFU log2/exp2 and double-single log/exp.
+std::optional<int> smallWholePower(nir_def *y) {
+    int first = 0;
+    for (unsigned i = 0; i < y->num_components; ++i) {
+        const auto s = nir_scalar_resolved(y, i);
+        if (!nir_scalar_is_const(s)) return std::nullopt;
+        const double v = nir_scalar_as_float(s);
+        if (!(v >= 2.0 && v <= 16.0) || v != std::trunc(v)) return std::nullopt;
+        const int n = int(v);
+        if (i == 0) first = n;
+        else if (n != first) return std::nullopt;
+    }
+    return first ? std::optional(first) : std::nullopt;
+}
+nir_def *binaryPower(nir_builder *b, nir_def *x, int n) {
+    nir_def *result = nullptr, *base = x;
+    for (unsigned k = unsigned(n); k; k >>= 1) {
+        if (k & 1) result = result ? nir_fmul(b, result, base) : base;
+        if (k > 1) base = nir_fmul(b, base, base);
+    }
+    return result;
+}
 // The magnitude's power, preserving the sign bit (including -0.0) for odd integral powers.
 nir_def *power(nir_builder *b, nir_def *x, nir_def *y, nir_def *magnitude) {
     nir_def *whole = nir_feq(b, y, nir_ftrunc(b, y)), *half = nir_fmul_imm(b, y, 0.5), *odd = nir_iand(b, whole, nir_fneu(b, half, nir_ftrunc(b, half)));
     nir_def *signedMag = nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude);
     nir_def *result = nir_bcsel(b, nir_iand(b, nir_flt_imm(b, x, 0), nir_inot(b, whole)), like(b, x, NAN), signedMag);
     return nir_bcsel(b, nir_feq_imm(b, y, 0), like(b, x, 1), result);
+}
+// Shared helper for pow (positive = false) and powr (positive = true). Checks smallWholePower once and keeps
+// negative-base powr consistent (NaN) on both the binary-exponentiation fast path and the fallback path.
+template <bool positive, class Magnitude>
+nir_def *powerOf(nir_builder *b, nir_def *x, nir_def *y, Magnitude &&magnitude) {
+    if (auto n = smallWholePower(y)) {
+        if constexpr (positive) return nir_bcsel(b, nir_flt_imm(b, x, 0), like(b, x, NAN), binaryPower(b, nir_fabs(b, x), *n));
+        return binaryPower(b, x, *n);
+    }
+    if constexpr (positive) return nir_bcsel(b, nir_flt_imm(b, x, 0), like(b, x, NAN), magnitude());
+    return power(b, x, y, magnitude());
 }
 nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
     nir_def *y = nir_i2fN(b, n, x->bit_size), *magnitude = nir_fpow(b, nir_fabs(b, x), y);
@@ -624,7 +657,7 @@ Value sineAndCosine(const Call &c) {
     return {c.t.fit(nir_fsin(c.b(), x), t)};
 }
 Value preciseSineAndCosine(const Call &c) {
-    const auto wave = precise::wave(c.b(), c.def(0));
+    const auto wave = precise::wave(c.t, c.def(0));
     auto *t = c.call.getType();
     c.t.store(c.t.deref(c.operand(1), t), t, {wave.cosine}, 0);
     return {wave.sine};
@@ -666,8 +699,11 @@ const std::unordered_map<std::string_view, Emit> &preciseTable() {
         {"sqrt", A(precise::squareRoot(b, x[0]))}, {"fmod", R(precise::remainder)}, {"remainder", R(precise::nearestRemainder)},
         {"exp", A(precise::exponential(b, x[0]))}, {"exp10", A(precise::powerOfTen(b, x[0]))},
         {"sinh", A(hyperbolicSine(b, x[0], precise::exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, precise::exponential(b, nir_fabs(b, x[0]))))},
-        {"pow", A(power(b, x[0], x[1], precise::powerOfMagnitude(b, x[0], x[1])))}, {"powr", A(precise::powerOfMagnitude(b, x[0], x[1]))},
-        {"sin", A(precise::wave(b, x[0]).sine)}, {"cos", A(precise::wave(b, x[0]).cosine)}, {"tan", A(slope(b, precise::wave(b, x[0])))}, {"sincos", preciseSineAndCosine},
+        {"pow", A(powerOf<false>(b, x[0], x[1], [&] { return precise::powerOfMagnitude(b, x[0], x[1]); }))},
+        {"powr", A(powerOf<true>(b, x[0], x[1], [&] { return precise::powerOfMagnitude(b, x[0], x[1]); }))},
+        {"sin", [](const Call &c) -> Value { return {precise::wave(c.t, c.def(0)).sine}; }},
+        {"cos", [](const Call &c) -> Value { return {precise::wave(c.t, c.def(0)).cosine}; }},
+        {"tan", [](const Call &c) -> Value { return {slope(c.b(), precise::wave(c.t, c.def(0)))}; }}, {"sincos", preciseSineAndCosine},
         {"sinpi", A(precise::waveOfHalfTurns(b, x[0]).sine)}, {"cospi", A(precise::waveOfHalfTurns(b, x[0]).cosine)}, {"tanpi", A(slope(b, precise::waveOfHalfTurns(b, x[0])))},
         {"atan", A(angle(b, x[0], like(b, x[0], 1), true))}, {"atanpi", A(nir_fmul_imm(b, angle(b, x[0], like(b, x[0], 1), true), M_1_PI))},
         {"atan2", A(angle(b, x[0], x[1], true))}, {"atan2pi", A(nir_fmul_imm(b, angle(b, x[0], x[1], true), M_1_PI))}};
@@ -695,7 +731,8 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"sinh", A(hyperbolicSine(b, x[0], exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, exponential(b, nir_fabs(b, x[0]))))},
         {"tanh", A(hyperbolicTangent(b, x[0]))}, {"asinh", A(inverseHyperbolicSine(b, x[0]))},
         {"acosh", A(inverseHyperbolicCosine(b, x[0]))}, {"atanh", A(inverseHyperbolicTangent(b, x[0]))},
-        {"pow", A(power(b, x[0], x[1], nir_fpow(b, nir_fabs(b, x[0]), x[1])))}, {"powr", A(nir_fpow(b, x[0], x[1]))},
+        {"pow", A(powerOf<false>(b, x[0], x[1], [&] { return nir_fpow(b, nir_fabs(b, x[0]), x[1]); }))},
+        {"powr", A(powerOf<true>(b, x[0], x[1], [&] { return nir_fpow(b, x[0], x[1]); }))},
         {"fmod", [](const Call &c) -> Value { return {fmod(c.b(), c.def(0), c.def(1), c.call.getType())}; }},
         {"nextafter", A(nextAfter(b, x[0], x[1]))},
         {"fdim", A(nir_fmax(b, nir_fsub(b, x[0], x[1]), like(b, x[0], 0)))}, {"copysign", A(nir_copysign(b, x[0], x[1]))}, {"ldexp", A(nir_ldexp(b, x[0], x[1]))},

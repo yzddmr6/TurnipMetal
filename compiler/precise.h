@@ -36,7 +36,7 @@ nir_def *powerOfMagnitude(nir_builder *, nir_def *x, nir_def *y);     // |x| to 
 struct Wave {
     nir_def *sine, *cosine;
 };
-Wave wave(nir_builder *, nir_def *radians);
+Wave wave(Translator &, nir_def *radians);
 Wave waveOfHalfTurns(nir_builder *, nir_def *);
 
 }  // namespace precise

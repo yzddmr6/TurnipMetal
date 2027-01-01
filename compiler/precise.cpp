@@ -225,28 +225,49 @@ nir_def *powerOfMagnitude(nir_builder *b, nir_def *x, nir_def *y) {
     return nir_bcsel(b, nir_feq_imm(b, x, 1), nir_imm_float(b, 1), nir_bcsel(b, ordinary, result, nir_fpow(b, x, y)));
 }
 
-// The multiple of a quarter turn is found in integers, with as many digits of 1 / (2 pi) as x needs: M. H. Payne and R. N. Hanek, Radian
-// reduction for trigonometric functions, 1983.
-Wave wave(nir_builder *b, nir_def *radians) {
+// Below 4096, |q| < 2^12 so 11/12/12-bit splits of pi/2 multiply exactly in float32 without FMA (at most 2.3 ULP over all floats below 4096).
+// Larger magnitudes, infinities and NaNs fall back to M. H. Payne and R. N. Hanek, Radian reduction for trigonometric functions, 1983.
+Wave wave(Translator &t, nir_def *radians) {
+    nir_builder *b = &t.b;
     Exact exact(b);
-    static constexpr uint32_t inverse[] = {0, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410};
-    nir_def *x = nir_fabs(b, radians), *mantissa = nir_ior_imm(b, nir_ishl_imm(b, x, 8), 0x80000000);
-    nir_def *exponent = nir_iadd_imm(b, nir_ushr_imm(b, x, 23), -126), *from = nir_ushr_imm(b, exponent, 5), *shift = nir_iand_imm(b, exponent, 31);
-    nir_def *words[3], *digits[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        digits[i] = nir_imm_int(b, inverse[i]);
-        for (unsigned k = 1; k + i < std::size(inverse); ++k) digits[i] = nir_bcsel(b, nir_ieq_imm(b, from, k), nir_imm_int(b, inverse[k + i]), digits[i]);
-    }
-    for (unsigned i = 0; i < 3; ++i) words[i] = nir_ior(b, nir_ishl(b, digits[i], shift), nir_ushr(b, nir_ushr_imm(b, digits[i + 1], 1), nir_isub_imm(b, 31, shift)));
-    nir_def *turns = nir_iadd(b, nir_umul_2x32_64(b, mantissa, words[1]), nir_u2u64(b, nir_umul_high(b, mantissa, words[2])));
-    nir_def *high = nir_iadd(b, nir_unpack_64_2x32_split_y(b, turns), nir_imul(b, mantissa, words[0])), *low = nir_unpack_64_2x32_split_x(b, turns);
-    nir_def *quadrant = nir_ushr_imm(b, nir_iadd_imm(b, high, 1 << 29), 30);
-    high = nir_isub(b, high, nir_ishl_imm(b, quadrant, 30));
+    nir_def *x = nir_fabs(b, radians);
+    nir_def *qf = nir_fround_even(b, nir_fmul_imm(b, x, 2.0 / M_PI));
+    nir_def *rFast = nir_fsub(b, nir_fsub(b, nir_fsub(b, nir_fsub(b, x, nir_fmul_imm(b, qf, 0x1.920000p+0)),
+                                                      nir_fmul_imm(b, qf, 0x1.fb4000p-12)),
+                                          nir_fmul_imm(b, qf, 0x1.444000p-24)),
+                              nir_fmul_imm(b, qf, 0x1.68c234p-39));
+    nir_def *qFast = nir_f2i32(b, qf);
 
-    nir_def *negative = nir_ishr_imm(b, high, 31), *size = nir_fadd(b, nir_fmul_imm(b, nir_u2f32(b, nir_ixor(b, high, negative)), 0x1p32), nir_u2f32(b, nir_ixor(b, low, negative)));
-    nir_def *r = nir_ixor(b, nir_fmul_imm(b, size, M_PI_2 * 0x1p-62), signOf(b, negative)), *small = nir_flt_imm(b, x, M_PI_4);
-    r = nir_bcsel(b, small, x, nir_bcsel(b, nir_flt_imm(b, x, INFINITY), r, nir_imm_float(b, NAN)));
-    Wave result = waveInQuadrant(b, r, nir_bcsel(b, small, nir_imm_int(b, 0), quadrant));
+    const unsigned mask = nir_component_mask(radians->num_components);
+    auto *rVar = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, radians->num_components), "wave_r");
+    auto *qVar = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_INT, radians->num_components), "wave_q");
+    nir_store_var(b, rVar, rFast, mask);
+    nir_store_var(b, qVar, qFast, mask);
+
+    nir_def *needSlow = nir_inot(b, nir_ball(b, nir_flt_imm(b, x, 4096.0)));
+    t.when(needSlow, [&] {
+        static constexpr uint32_t inverse[] = {0, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410};
+        nir_def *mantissa = nir_ior_imm(b, nir_ishl_imm(b, x, 8), 0x80000000);
+        nir_def *exponent = nir_iadd_imm(b, nir_ushr_imm(b, x, 23), -126), *from = nir_ushr_imm(b, exponent, 5), *shift = nir_iand_imm(b, exponent, 31);
+        nir_def *words[3], *digits[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            digits[i] = nir_imm_int(b, inverse[i]);
+            for (unsigned k = 1; k + i < std::size(inverse); ++k) digits[i] = nir_bcsel(b, nir_ieq_imm(b, from, k), nir_imm_int(b, inverse[k + i]), digits[i]);
+        }
+        for (unsigned i = 0; i < 3; ++i) words[i] = nir_ior(b, nir_ishl(b, digits[i], shift), nir_ushr(b, nir_ushr_imm(b, digits[i + 1], 1), nir_isub_imm(b, 31, shift)));
+        nir_def *turns = nir_iadd(b, nir_umul_2x32_64(b, mantissa, words[1]), nir_u2u64(b, nir_umul_high(b, mantissa, words[2])));
+        nir_def *high = nir_iadd(b, nir_unpack_64_2x32_split_y(b, turns), nir_imul(b, mantissa, words[0])), *low = nir_unpack_64_2x32_split_x(b, turns);
+        nir_def *quadrant = nir_ushr_imm(b, nir_iadd_imm(b, high, 1 << 29), 30);
+        high = nir_isub(b, high, nir_ishl_imm(b, quadrant, 30));
+
+        nir_def *negative = nir_ishr_imm(b, high, 31), *size = nir_fadd(b, nir_fmul_imm(b, nir_u2f32(b, nir_ixor(b, high, negative)), 0x1p32), nir_u2f32(b, nir_ixor(b, low, negative)));
+        nir_def *r = nir_ixor(b, nir_fmul_imm(b, size, M_PI_2 * 0x1p-62), signOf(b, negative)), *small = nir_flt_imm(b, x, M_PI_4);
+        r = nir_bcsel(b, small, x, nir_bcsel(b, nir_flt_imm(b, x, INFINITY), r, nir_imm_float(b, NAN)));
+        nir_store_var(b, rVar, r, mask);
+        nir_store_var(b, qVar, nir_bcsel(b, small, nir_imm_int(b, 0), quadrant), mask);
+    });
+
+    Wave result = waveInQuadrant(b, nir_load_var(b, rVar), nir_load_var(b, qVar));
     return {nir_ixor(b, result.sine, signOf(b, radians)), result.cosine};
 }
 
