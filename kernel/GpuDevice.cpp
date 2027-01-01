@@ -299,15 +299,17 @@ IOReturn GpuDevice::signal(GpuConnection *c,const GpuPoint &point)
     mark(marked);
     arm();
     drive();
-    if(shared) {
-        config_.services.event_signal(shared->shared,point.value);
-        {
-            GpuHeld held(lock_);
-            dropTimelineLocked(shared);
-        }
-        bury();
-    }
+    if(shared)tell({shared,point.value});
     return kIOReturnSuccess;
+}
+void GpuDevice::tell(const GpuMoment &signal)
+{
+    config_.services.event_signal(signal.timeline->shared,signal.value);
+    {
+        GpuHeld held(lock_);
+        dropTimelineLocked(signal.timeline);
+    }
+    bury();
 }
 /* On a thread that all of IOSurface's listeners share. */
 void GpuDevice::eventSignaled(const void *shared)
@@ -691,6 +693,33 @@ void GpuDevice::lose()
         __atomic_store_n(&c->slots.page->lost,1u,__ATOMIC_RELEASE);
         c->slots.wake();
         for(GpuJob *job=c->first;job;job=job->later)GpuWakeup(&job->queue->waiting);   /* the kernel waits for no other */
+    }
+    GpuCallEnter(sweeper_);
+}
+/* IOSurface has the waits for shared events and knows of no GPU: what unfinished jobs were to signal is signalled, as if they were skipped.
+ * Not in lose(): the platform calls that under the lock its power.acquire() takes, for which IOSurface's thread may be waiting. */
+void GpuDevice::abandon()
+{
+    {
+        GpuHeld held(lock_);
+        for(GpuConnection *c=connections_;c;c=c->next)
+            for(GpuJob *job=c->first;job;job=job->later)
+                if(job->held_by)job->skipped=true;     /* or the signals put it in the line, and its surfaces' pages are wired for it */
+    }
+    for(;;) {
+        GpuMoment left;
+        {
+            GpuHeld held(lock_);
+            GpuHeld completion(scheduler_.completion());
+            for(GpuConnection *c=connections_;c && !left.timeline;c=c->next)
+                for(GpuJob *job=c->last;job && !left.timeline;job=job->earlier)   /* the newest first: mostly the highest value */
+                    for(unsigned i=0;i<job->signals;++i)
+                        if(const GpuMoment &signal=job->signal()[i];signal.timeline->shared && signal.timeline->reached()<signal.value)left=signal;
+            if(!left.timeline)return;
+            left.timeline->advance(left.value);
+            ++left.timeline->references;
+        }
+        tell(left);
     }
 }
 void GpuDevice::faulted(uint64_t iova)

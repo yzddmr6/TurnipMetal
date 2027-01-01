@@ -49,7 +49,7 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned operation,unsigned long
     else if(operation==CacheSignal) {
         auto *signal=reinterpret_cast<CacheSignalRequest *>(argument);
         signal->result=gDevice->waitSurface(cache,UINT64_MAX,&run);
-        if(!signal->result)eventSignal(signal->event,signal->value);
+        if(!signal->result || gDevice->lost())eventSignal(signal->event,signal->value);
     }
 }
 void *watch(void *surface)

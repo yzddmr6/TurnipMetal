@@ -445,6 +445,7 @@ void GpuDevice::sweepCall(void *self,void *)
 {
     auto *device=static_cast<GpuDevice *>(self);
     device->retired();                                 /* place() may already have seen the fence */
+    if(device->lost())device->abandon();
     device->probe();
     device->sweep();
 }

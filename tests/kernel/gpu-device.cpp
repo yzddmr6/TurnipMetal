@@ -1361,6 +1361,71 @@ static void lostWriters()
     cpu.join();
 }
 
+/* No GPU any more, and nobody's wait for an event depends on it: neither on the jobs on the rings nor on those that wait themselves. */
+static void lostEvents()
+{
+    Rig rig;
+    Client a(rig,"a"),b(rig,"b");
+    IOSurfaceSharedEvent *const both=Rig::sharedEvent(1,{&a.task}),*const idle=Rig::sharedEvent(2,{&a.task},4),
+        *const go=Rig::sharedEvent(3,{&a.task}),*const answer=Rig::sharedEvent(4,{&a.task,&b.task});
+    const auto in_both=a.importEvent(1),in_go=a.importEvent(3),in_answer=a.importEvent(4),in_b=b.importEvent(4);
+    a.importEvent(2);
+    const auto q=a.queue();
+    a.submit(q.handle,{{a.ib(1)},{},{},{{in_both.handle,1}}});
+    a.submit(q.handle,{{a.ib(2)},{},{},{{in_both.handle,7}}});
+    a.submit(a.queue().handle,{{a.ib(3)},{},{{in_go.handle,1}},{{in_answer.handle,3}}});
+    Rig::surface(1,Page,{&b.task});
+    const auto in_s=b.import(1);
+    rig.squeeze();                                     /* takes the surface's pages back */
+    b.submit(b.queue().handle,{{b.ib(4)},{{in_s.handle,GpuSurfaceWrite,0}},{{in_b.handle,3}}});
+    rig.settle();
+    const uint64_t wired=rig.device.wiredBytes();
+    rig.device.halt(true);
+    rig.device.lose();
+    CHECK(!both->completedValue() && !answer->completedValue());   /* not with what the caller holds */
+    rig.settle();
+    CHECK(both->completedValue()==7 && answer->completedValue()==3 && idle->completedValue()==4 && !go->completedValue());
+    GpuRun run{};
+    CHECK(rig.device.wiredBytes()==wired);
+    CHECK(!rig.device.waitSurface(Rig::surfaces()[1].get(),UINT64_MAX,&run));
+    go->signal(1);
+    rig.restart();                                     /* or the jobs would keep the events beyond the test */
+    rig.device.halt(false);
+    rig.device.retired();
+    rig.run();
+}
+/* It does not start again after a recovery took the jobs back: the blamed one is done, and nobody was told. */
+static void lostAfterRewind()
+{
+    Rig rig;
+    Client bad(rig,"bad"),good(rig,"good");
+    IOSurfaceSharedEvent *const of_bad=Rig::sharedEvent(1,{&bad.task}),*const of_good=Rig::sharedEvent(2,{&good.task}),
+        *const of_surface=Rig::sharedEvent(3,{});
+    Rig::surface(1,Page,{&good.task});
+    bad.submit(bad.queue().handle,{{bad.ib(1)},{},{},{{bad.importEvent(1).handle,5}}});
+    good.submit(good.queue().handle,{{good.ib(2)},{{good.import(1).handle,GpuSurfaceWrite,0}},{},{{good.importEvent(2).handle,6}}});
+    rig.hang_at=1;
+    rig.run();
+    /* IOSurface's own request to signal once the surface is written; its thread may end before. */
+    struct {uint64_t operation=0,value=9;IOSurfaceSharedEvent *event;IOReturn result=kIOReturnSuccess;} request{.event=of_surface};
+    const auto ask=[&] {Rig::surfaces()[1]->current->call(9,reinterpret_cast<uintptr_t>(&request));return request.result;};
+    HostAbort(std::this_thread::get_id());
+    CHECK(ask()==kIOReturnTimeout && !of_surface->completedValue());
+    uint32_t replayed=0;
+    rig.device.halt(true);
+    rig.wipe();
+    CHECK(rig.device.rewind(true,&replayed)==1 && replayed==1);
+    rig.device.lose();
+    rig.settle();
+    CHECK(of_bad->completedValue()==5 && of_good->completedValue()==6);
+    CHECK(ask()==kIOReturnAborted && of_surface->completedValue()==9);
+    rig.hang_at=0;
+    rig.restart();
+    rig.device.halt(false);
+    rig.device.retired();
+    rig.run();
+}
+
 /* What was unmapped while the GPU slept is not reached after it woke. */
 static void asleep()
 {
@@ -1477,7 +1542,7 @@ int main()
     besideALargeSurface();idleSurfaces();renderServerFirst();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
     waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();dying();
-    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
+    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();lostEvents();lostAfterRewind();asleep();recovering();refusals();clocks();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;

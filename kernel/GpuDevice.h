@@ -218,6 +218,8 @@ private:
     bool followLocked(GpuTimeline *);
     void awaitLocked(GpuTimeline *,uint64_t value);
     void arm();                                        /* without lock_, after whatever may have lined jobs up */
+    void tell(const GpuMoment &);                      /* IOSurface, of a shared event's value; takes the caller's reference, without lock_ */
+    void abandon();
     uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
     IOReturn charge(uint64_t bytes,bool render_server);
     void refund(uint64_t bytes);
