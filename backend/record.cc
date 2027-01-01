@@ -41,6 +41,39 @@ void recycle(Device *d, VkCommandBuffer commands) {
     vkFreeCommandBuffers(d->handle, state(d).commands, 1, &commands);
 }
 
+constexpr size_t queryPoolsKept = 64;
+
+VkQueryPool takeQueries(Device *d) {
+    {
+        std::lock_guard lock(state(d).queriesMutex);
+        if (!state(d).queries.empty()) {
+            VkQueryPool pool = state(d).queries.back();
+            state(d).queries.pop_back();
+            return pool;
+        }
+    }
+    const VkQueryPoolCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_OCCLUSION,
+        .queryCount = queriesPerPool,
+    };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (vkCreateQueryPool(d->handle, &info, nullptr, &pool) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return pool;
+}
+
+void recycle(Device *d, VkQueryPool pool) {
+    {
+        std::lock_guard lock(state(d).queriesMutex);
+        if (state(d).queries.size() < queryPoolsKept) {
+            state(d).queries.push_back(pool);
+            return;
+        }
+    }
+    vkDestroyQueryPool(d->handle, pool, nullptr);
+}
+
 void dispatch(VkCommandBuffer commands, const Dispatch &work) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     tu_dispatch_info info = {.unaligned = work.threadsPerGrid[0] != 0, .indirect = work.indirect, .shared_size = work.threadgroupBytes};
@@ -126,9 +159,13 @@ void copy(VkCommandBuffer commands, VkImage from, uint64_t to, const VkBufferIma
 void fill(VkCommandBuffer commands, const Memory &memory, uint32_t word) {
     vkCmdFillBuffer(commands, BufferAt(memory.address, memory.bytes), 0, memory.bytes, word);
 }
-void copyResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint64_t to) {
-    vkCmdCopyQueryPoolResults(commands, pool, query, 1, BufferAt(to, sizeof(uint64_t)), 0, sizeof(uint64_t),
+void copyResults(VkCommandBuffer commands, VkQueryPool pool, uint32_t first, uint32_t count, uint64_t to) {
+    vkCmdCopyQueryPoolResults(commands, pool, first, count, BufferAt(to, uint64_t(count) * sizeof(uint64_t)), 0, sizeof(uint64_t),
                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+}
+
+void copyResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint64_t to) {
+    copyResults(commands, pool, query, 1, to);
 }
 
 void addResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint64_t scratch, uint64_t to) {

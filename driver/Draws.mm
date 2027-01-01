@@ -7,7 +7,6 @@
 
 namespace {
 
-constexpr uint32_t queriesPerPool = 64;
 
 VkIndexType vulkanType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; }
 
@@ -165,13 +164,9 @@ void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset)
     endQuery();
     if (mode == MTLVisibilityResultModeDisabled) return;
     if (!_pass.hasVisibilityBuffer()) return _recording.fail(@"setVisibilityResultMode: without a visibility result buffer");
-    if (!_queries || _queriesUsed == queriesPerPool) {
-        const VkQueryPoolCreateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_OCCLUSION,
-            .queryCount = queriesPerPool,
-        };
-        if (vkCreateQueryPool(_recording.device->_gpu->handle, &info, nullptr, &_queries) != VK_SUCCESS)
+    if (!_queries || _queriesUsed == adreno::queriesPerPool) {
+        _queries = adreno::takeQueries(_recording.device->_gpu);
+        if (!_queries)
             return _recording.failWithoutMemoryFor(@"queries");
         upkeep.retain(_queries);
         _queriesUsed = 0;

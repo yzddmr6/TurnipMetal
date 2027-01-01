@@ -78,7 +78,7 @@ void Upkeep::release() {
     if (!_device) return;
     adreno::Device *gpu = _device->_gpu;
     for (VkCommandBuffer commands : _commands) adreno::recycle(gpu, commands);
-    for (VkQueryPool queries : _queries) vkDestroyQueryPool(gpu->handle, queries, nullptr);
+    for (VkQueryPool queries : _queries) adreno::recycle(gpu, queries);
     os_unfair_lock_lock(&poolLock);
     std::erase_if(_blocks, [](const ArgumentBlock &block) {
         const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;

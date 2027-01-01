@@ -146,6 +146,8 @@ struct State : Device {
     Kept kept;
     std::mutex commandsMutex;
     VkCommandPool commands;
+    std::mutex queriesMutex;
+    std::vector<VkQueryPool> queries;
     std::mutex submitting;
     Jobs jobs;
     std::mutex stepsMutex;                             // for the builders too
