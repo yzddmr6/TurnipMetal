@@ -393,7 +393,8 @@ static void viewsLeaveAnImageCompressed() {
 
 // With a format for depth or stencil: tests and writes them, and draws to nothing else.
 static VkPipeline graphics(const char *fragment, bool blends = false, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                           VkFormat depth = VK_FORMAT_UNDEFINED, VkFormat stencil = VK_FORMAT_UNDEFINED, const char *patches = nullptr) {
+                           VkFormat depth = VK_FORMAT_UNDEFINED, VkFormat stencil = VK_FORMAT_UNDEFINED, const char *patches = nullptr,
+                           VkFormat color = VK_FORMAT_B8G8R8A8_UNORM) {
     std::vector<std::pair<VkShaderStageFlagBits, std::string>> names = {{VK_SHADER_STAGE_FRAGMENT_BIT, fragment}};
     if (patches) names.insert(names.end(), {{VK_SHADER_STAGE_VERTEX_BIT, patches + " vertex"s},
                                             {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, patches + " control"s},
@@ -436,7 +437,7 @@ static VkPipeline graphics(const char *fragment, bool blends = false, VkSampleCo
     const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY};
     const VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3,
                                                       .pDynamicStates = states};
-    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat format = color;
     const VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = colors,
                                                      .pColorAttachmentFormats = &format, .depthAttachmentFormat = depth,
                                                      .stencilAttachmentFormat = stencil};
@@ -1302,6 +1303,105 @@ static void aSingleDrawClearingACompressedTargetStaysInSysmem(Queue *queue) {
     vkDestroyPipeline(device->handle, blended, nullptr);
     destroy(linear);
     destroy(compressed);
+}
+
+// Recreating a VkImage over the same backing memory (IOSurface rewraps, MTLHeap placements) keeps its autotune history,
+// while reusing the same IOVA and view offset for a different format or UBWC state does not collide with it.
+static void recreatedImagesKeepAutotuneHistory(Queue *queue) {
+    const Allocation shared = allocation(8 << 20, Storage::Private, 4096);
+    const auto makeTarget = [&](VkFormat format, const VkSubresourceLayout *linearLayout = nullptr) {
+        Picture p = {.memory = shared};
+        const VkImageDrmFormatModifierExplicitCreateInfoEXT placed = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = 0,
+            .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = linearLayout};
+        const VkImageCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = linearLayout ? &placed : nullptr, .imageType = VK_IMAGE_TYPE_2D,
+            .format = format, .extent = {1024, 1024, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = linearLayout ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        CHECK(vkCreateImage(device->handle, &info, nullptr, &p.image) == VK_SUCCESS);
+        VkMemoryRequirements needs;
+        vkGetImageMemoryRequirements(device->handle, p.image, &needs);
+        CHECK(needs.size <= shared.bytes);
+        CHECK(vkBindImageMemory(device->handle, p.image, shared.memory, shared.offset) == VK_SUCCESS);
+        const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = p.image,
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(device->handle, &view, nullptr, &p.view) == VK_SUCCESS);
+        return p;
+    };
+    const auto destroyTarget = [](const Picture &p) {
+        vkDestroyImageView(device->handle, p.view, nullptr);
+        vkDestroyImage(device->handle, p.image, nullptr);
+    };
+
+    VkPipeline bgra = graphics("fragment0", true);
+    VkPipeline rgba = graphics("fragment0", true, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, nullptr,
+                               VK_FORMAT_R8G8B8A8_UNORM);
+    auto runBlended = [&](const Picture &target, VkPipeline pipeline, const std::function<void(const fake::Job &)> &inspect = {}) {
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+        for (unsigned i = 0; i < 2; i++)
+            draw(buffer, pipeline, {1024, 1024}, i);
+        vkCmdEndRendering(buffer);
+        CHECK(run(queue, buffer));
+        const fake::Job &job = fake::jobs.back();
+        const Seen seen = look(job);
+        if (inspect) inspect(job);
+        recycle(device, buffer);
+        return seen;
+    };
+
+    const Picture first = makeTarget(VK_FORMAT_B8G8R8A8_UNORM);
+    const uint32_t firstOffset = tu_image_view_from_handle(first.view)->view.offset;
+    CHECK(tu_image_view_from_handle(first.view)->view.ubwc_enabled);
+    const uint64_t fenceAddr = state(device).tu->global_bo->iova + gb_offset(autotune_fence);
+    uint64_t startIova = 0;
+    uint32_t fence = 0;
+    const Seen cold = runBlended(first, bgra, [&](const fake::Job &job) {
+        Streams emulate([&](const Packet &packet) {
+            if (packet.opcode != CP_EVENT_WRITE7 || packet.payload.size() < 3) return;
+            const uint32_t event = packet.payload[0] & CP_EVENT_WRITE7_0_EVENT__MASK;
+            const uint64_t at = packet.payload[1] | uint64_t(packet.payload[2]) << 32;
+            if (event == ZPASS_DONE && !startIova) startIova = at;
+            else if (event == CACHE_FLUSH_TS && packet.payload.size() >= 4 && at == fenceAddr) fence = packet.payload[3];
+        });
+        emulate.run(job);
+    });
+    CHECK(!cold.tiles && cold.samples == 2 && startIova && fence);
+
+    const uint64_t endIova = startIova + 16;           // offsetof(rp_gpu_data, samples_end)
+    const fake::Bo *sampleBo = fake::find(endIova);
+    CHECK(sampleBo && endIova + sizeof(uint64_t) <= sampleBo->iova + sampleBo->bytes);
+    const uint64_t samples = 2ull * 1024 * 1024;
+    memcpy(sampleBo->memory + (endIova - sampleBo->iova), &samples, sizeof(samples));
+    state(device).tu->global_bo_map->autotune_fence = fence;
+    VkCommandBuffer drain = commands();
+    CHECK(run(queue, drain));
+    recycle(device, drain);
+    destroyTarget(first);
+
+    const Picture second = makeTarget(VK_FORMAT_B8G8R8A8_UNORM);
+    CHECK(tu_image_from_handle(second.image)->iova == shared.address);
+    CHECK(runBlended(second, bgra).tiles > 0);
+    destroyTarget(second);
+
+    const Picture otherFormat = makeTarget(VK_FORMAT_R8G8B8A8_UNORM);
+    CHECK(tu_image_view_from_handle(otherFormat.view)->view.offset == firstOffset);
+    CHECK(!runBlended(otherFormat, rgba).tiles);
+    destroyTarget(otherFormat);
+
+    const VkSubresourceLayout linearLayout = {.offset = firstOffset, .size = 1024 * 1024 * 4, .rowPitch = 1024 * 4};
+    const Picture linear = makeTarget(VK_FORMAT_B8G8R8A8_UNORM, &linearLayout);
+    CHECK(tu_image_from_handle(linear.image)->iova == shared.address &&
+          tu_image_view_from_handle(linear.view)->view.offset == firstOffset &&
+          !tu_image_view_from_handle(linear.view)->view.ubwc_enabled);
+    CHECK(!runBlended(linear, bgra).tiles);
+    destroyTarget(linear);
+
+    vkDestroyPipeline(device->handle, bgra, nullptr);
+    vkDestroyPipeline(device->handle, rgba, nullptr);
+    free(device, shared);
 }
 
 // ---- depth and stencil
@@ -2356,6 +2456,7 @@ int main(int, char **arguments) {
     aBarrierForVertexFunctionsLeavesTileMemory(queue);
     onlyTilesOfTheRenderAreaAreDrawn(queue);
     aSingleDrawClearingACompressedTargetStaysInSysmem(queue);
+    recreatedImagesKeepAutotuneHistory(queue);
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);

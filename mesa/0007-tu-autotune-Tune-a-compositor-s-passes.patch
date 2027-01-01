@@ -12,26 +12,59 @@ one frame to the next:
 - A draw that reads its attachments counts what it reads.
 - A pass is known by the shape of its transient images, which are new
   objects in every frame.
+- Bound images are keyed by their backing IOVA and attachment properties
+  instead of monotonic image->id, since Metal clients wrap persistent
+  surfaces and heap allocations in new VkImage objects each frame.
 
-The first is HuJK's and the last Thxsry's.
+The first is HuJK's and the fourth Thxsry's.
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12
 Origin: https://github.com/Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: Gemini 2.5 Pro <noreply@google.com>
 ---
- src/freedreno/vulkan/tu_autotune.cc   | 34 ++++++++++++++++++++++++---
- src/freedreno/vulkan/tu_cmd_buffer.cc |  5 ++++
- 2 files changed, 36 insertions(+), 3 deletions(-)
+ src/freedreno/vulkan/tu_autotune.cc   | 71 +++++++++++++++++++++++++++--------
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  5 +++
+ 2 files changed, 61 insertions(+), 15 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index ce8927f..cc70df2 100644
+index ce8927f..d3680f2 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -881,13 +881,25 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+@@ -862,17 +862,20 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+     */
+ 
+    struct PACKED packed_att_properties {
+-      /* Use img_id (stable monotonic creation counter) + view offset rather than
+-       * IOVA, so that the hash is consistent across separate process runs of the
+-       * same API call sequence (e.g. apitrace replay).
++      /* Bound images keep their backing IOVA across per-frame VkImage wrappers
++       * (IOSurface rewraps, heap placements, recycled allocations), while
++       * transient images have no stable IOVA and are keyed by shape with bit
++       * 63 set (ARM SMMU IOVA is at most 48 bits).
+        */
+       uint64_t img_id;
+       uint32_t view_offset;
+-      bool load;
+-      bool store;
+-      bool load_stencil;
+-      bool store_stencil;
++      uint32_t format;
++      uint8_t samples;
++      uint8_t ubwc;
++      uint8_t ops;
++      uint8_t clear_mask;
+    };
++   static_assert(sizeof(packed_att_properties) == 20);
+ 
+    auto get_hash = [&](uint32_t *data, size_t size) {
+       uint32_t *ptr = data;
+@@ -881,18 +884,40 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
        *ptr++ = framebuffer->layers;
  
        for (unsigned i = 0; i < pass->attachment_count; i++) {
-+         const struct tu_image *image = cmd->state.attachments[i]->image;
++         const struct tu_image_view *iview = cmd->state.attachments[i];
++         const struct tu_image *image = iview->image;
 +
           /* Every image reaching a render pass must have an identity (see
            * tu_image_id_mode); 0 means a new image path missed assigning one.
@@ -44,18 +77,37 @@ index ce8927f..cc70df2 100644
 +          */
 +         const bool transient =
 +            image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
++         assert(transient ||
++                (image->iova != 0 && !(image->iova & BITFIELD64_BIT(63))));
  
++         const struct tu_render_pass_attachment *att = &pass->attachments[i];
           packed_att_properties props = {
 -            .img_id = cmd->state.attachments[i]->image->id,
+-            .view_offset = cmd->state.attachments[i]->view.offset,
+-            .load = pass->attachments[i].load,
+-            .store = pass->attachments[i].store,
+-            .load_stencil = pass->attachments[i].load_stencil,
+-            .store_stencil = pass->attachments[i].store_stencil,
 +            .img_id = transient ? BITFIELD64_BIT(63) |
 +                                  (uint64_t) image->vk.format << 32 |
 +                                  image->vk.extent.width << 16 |
 +                                  image->vk.extent.height
-+                                : image->id,
-             .view_offset = cmd->state.attachments[i]->view.offset,
-             .load = pass->attachments[i].load,
-             .store = pass->attachments[i].store,
-@@ -1861,6 +1873,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
++                                : image->iova,
++            .view_offset = iview->view.offset,
++            .format = static_cast<uint32_t>(iview->vk.format),
++            .samples = static_cast<uint8_t>(att->samples),
++            .ubwc = static_cast<uint8_t>(
++               tu_image_view_fdl_view(iview, false)->ubwc_enabled |
++               (tu_image_view_fdl_view(iview, true)->ubwc_enabled << 1)),
++            .ops = static_cast<uint8_t>((att->load << 0) |
++                                        (att->store << 1) |
++                                        (att->load_stencil << 2) |
++                                        (att->store_stencil << 3)),
++            .clear_mask = static_cast<uint8_t>(att->clear_mask),
+          };
+ 
+          memcpy(ptr, &props, sizeof(packed_att_properties));
+@@ -1861,6 +1886,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
     if (pass->has_msrtss)
        return forced("Uses MSRTSS", render_mode::GMEM);
  
@@ -71,7 +123,7 @@ index ce8927f..cc70df2 100644
     /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
      * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
      * can cause significant performance issues.
-@@ -1886,8 +1907,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1886,8 +1920,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      * edge cases yet, we just disable the autotuner for small RPs entirely for now unless TUNE_SMALL is specified.
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
@@ -89,7 +141,7 @@ index ce8927f..cc70df2 100644
  
     if (!enabled)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index eb8b5dd..83f2c97 100644
+index a774fe9..1a282eb 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -8901,6 +8901,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
