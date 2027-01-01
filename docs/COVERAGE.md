@@ -31,12 +31,12 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 7 | 22 | 3 | 1 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **102** | **9** | **18** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -157,7 +157,6 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
-| Command allocators | 🟡 | allocatedSize 总是返回 0。 | | `metal4.frames-in-flight` |
 | Machine learning encoding | 🔵 | 没有用例创建机器学习编码器。 | | |
 | Tensors | 🟡 | 不支持多平面的张量。 | | `tensors.bytes`、`tensors.types`、`tensors.shader`、`tensors.sliced`、`tensors.of-a-pointer`、`tensors.copied`、`tensors.refused` |
 | Acquire and release memory ordering atomics | 🔵 | 只有编译器测试，没有真机用例。 | | |
@@ -176,6 +175,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Floating-point atomics | ✅ | | | `compute.float-atomics` |
 | Fragment visibility count accumulation | ✅ | | | `fragment.visibility-results-add-up`、`metal4.visibility-results-add-up` |
 | Argument tables | ✅ | | | `metal4.tables-as-they-are-at-each-draw`、`metal4.pictures-in-a-table`、`metal4.vertices-by-address` |
+| Command allocators | ✅ | | | `metal4.frames-in-flight` |
 | Decoupled command queues and command buffers | ✅ | | | `metal4.order`、`metal4.events`、`metal4.feedback`、`metal4.pass-in-parts`、`metal4.frames-in-flight` |
 | Texture view pools | ✅ | | | `view-pools.read`、`view-pools.written`、`view-pools.copied` |
 | Command barriers | ✅ | | | `metal4.order`、`metal4.order-of-passes` |

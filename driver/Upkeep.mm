@@ -27,7 +27,88 @@ void freeBlock(adreno::Device *gpu, const ArgumentBlock &block) {
     else operator delete(block.memory.contents);
 }
 
+ArgumentBlock takeGlobal(adreno::Device *gpu, size_t bytes) {
+    ArgumentBlock block = {};
+    os_unfair_lock_lock(&poolLock);
+    const bool pooled = bytes <= blockBytes && !pool().empty();
+    if (pooled) {
+        block = pool().back();
+        pool().pop_back();
+    }
+    os_unfair_lock_unlock(&poolLock);
+    return pooled ? block : makeBlock(gpu, std::max(bytes, blockBytes));
+}
+
+void giveGlobal(adreno::Device *gpu, const ArgumentBlock &block) {
+    os_unfair_lock_lock(&poolLock);
+    const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;
+    if (keep) pool().push_back(block);
+    os_unfair_lock_unlock(&poolLock);
+    if (!keep) freeBlock(gpu, block);
+}
+
 }  // namespace
+
+ArgumentBlock BlockPool::take(adreno::Device *gpu, size_t bytes) {
+    os_unfair_lock_lock(&_lock);
+    for (auto it = _idle.end(); it != _idle.begin();) {
+        --it;
+        if (it->memory.bytes >= bytes) {
+            const ArgumentBlock block = *it;
+            _idle.erase(it);
+            os_unfair_lock_unlock(&_lock);
+            return block;
+        }
+    }
+    os_unfair_lock_unlock(&_lock);
+    const ArgumentBlock block = takeGlobal(gpu, bytes);
+    if (block.isOfGpu()) {
+        os_unfair_lock_lock(&_lock);
+        _bytes += block.memory.bytes;
+        os_unfair_lock_unlock(&_lock);
+    }
+    return block;
+}
+
+void BlockPool::give(adreno::Device *gpu, ArgumentBlock block) {
+    os_unfair_lock_lock(&_lock);
+    if (!_closed) {
+        _idle.push_back(block);
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _bytes -= block.memory.bytes;
+    os_unfair_lock_unlock(&_lock);
+    giveGlobal(gpu, block);
+}
+
+void BlockPool::close(adreno::Device *gpu) {
+    std::vector<ArgumentBlock> idle;
+    os_unfair_lock_lock(&_lock);
+    _closed = true;
+    idle.swap(_idle);
+    for (const ArgumentBlock &block : idle) _bytes -= block.memory.bytes;
+    os_unfair_lock_unlock(&_lock);
+    for (const ArgumentBlock &block : idle) giveGlobal(gpu, block);
+}
+
+void BlockPool::transfer(int64_t delta) {
+    os_unfair_lock_lock(&_lock);
+    _bytes = uint64_t(int64_t(_bytes) + delta);
+    os_unfair_lock_unlock(&_lock);
+}
+
+uint64_t BlockPool::allocatedBytes() const {
+    os_unfair_lock_lock(&_lock);
+    const uint64_t bytes = _bytes;
+    os_unfair_lock_unlock(&_lock);
+    return bytes;
+}
+
+void Upkeep::begin(AdrenoDevice *device, std::shared_ptr<BlockPool> pool) {
+    _device = device;
+    _pool = std::move(pool);
+}
 
 uint64_t Upkeep::nextSerial() {
     static std::atomic<uint64_t> serial;
@@ -37,15 +118,7 @@ uint64_t Upkeep::nextSerial() {
 Slice Upkeep::allocate(size_t bytes, size_t alignment) {
     size_t at = (_used + alignment - 1) & ~(alignment - 1);
     if (_blocks.empty() || at + bytes > _blocks.back().memory.bytes) {
-        ArgumentBlock block = {};
-        os_unfair_lock_lock(&poolLock);
-        const bool pooled = bytes <= blockBytes && !pool().empty();
-        if (pooled) {
-            block = pool().back();
-            pool().pop_back();
-        }
-        os_unfair_lock_unlock(&poolLock);
-        _blocks.push_back(pooled ? block : makeBlock(_device->_gpu, std::max(bytes, blockBytes)));
+        _blocks.push_back(_pool ? _pool->take(_device->_gpu, bytes) : takeGlobal(_device->_gpu, bytes));
         at = 0;
     }
     _used = at + bytes;
@@ -63,6 +136,15 @@ bool Upkeep::lacksMemory() const { return !std::ranges::all_of(_blocks, &Argumen
 
 void Upkeep::absorb(Upkeep &&other) {
     std::ranges::move(other._objects, std::back_inserter(_objects));
+    if (_pool != other._pool) {
+        uint64_t gpuBytes = 0;
+        for (const ArgumentBlock &block : other._blocks)
+            if (block.isOfGpu()) gpuBytes += block.memory.bytes;
+        if (gpuBytes) {
+            if (other._pool) other._pool->transfer(-int64_t(gpuBytes));
+            if (_pool) _pool->transfer(int64_t(gpuBytes));
+        }
+    }
     // The last block stays the one in use.
     _blocks.insert(_blocks.begin(), other._blocks.begin(), other._blocks.end());
     if (_blocks.size() == other._blocks.size()) _used = other._used;
@@ -79,14 +161,14 @@ void Upkeep::release() {
     adreno::Device *gpu = _device->_gpu;
     for (VkCommandBuffer commands : _commands) adreno::recycle(gpu, commands);
     for (VkQueryPool queries : _queries) vkDestroyQueryPool(gpu->handle, queries, nullptr);
-    os_unfair_lock_lock(&poolLock);
-    std::erase_if(_blocks, [](const ArgumentBlock &block) {
-        const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;
-        if (keep) pool().push_back(block);
-        return keep;
-    });
-    os_unfair_lock_unlock(&poolLock);
-    for (const ArgumentBlock &block : _blocks) freeBlock(gpu, block);
+    if (_pool) {
+        for (const ArgumentBlock &block : _blocks) {
+            if (block.isOfGpu()) _pool->give(gpu, block);
+            else freeBlock(gpu, block);
+        }
+    } else {
+        for (const ArgumentBlock &block : _blocks) giveGlobal(gpu, block);
+    }
     _objects.clear();
     _blocks.clear();
     _commands.clear();

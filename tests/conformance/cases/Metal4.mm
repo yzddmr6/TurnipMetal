@@ -215,16 +215,20 @@ CASE("metal4.events") {
 CASE("metal4.frames-in-flight") {
     // One command buffer for all frames, and three allocators, each reset once the GPU has done the frame before the last two.
     id<MTL4CommandAllocator> allocators[] = {[device newCommandAllocator], [device newCommandAllocator], [device newCommandAllocator]};
+    for (id<MTL4CommandAllocator> allocator : allocators)
+        expect(allocator.allocatedSize == 0, @"a fresh allocator already holds %llu bytes", allocator.allocatedSize);
     id<MTL4CommandBuffer> commands = [device newCommandBuffer];
     id<MTLSharedEvent> frames = [device newSharedEvent];
     id<MTLComputePipelineState> state = made(named(library(@"kernel void run(device uint *word [[buffer(0)]]) { *word += 1; }"), @"run"));
     id<MTLBuffer> word = used(buffer(4));
     id<MTL4ArgumentTable> arguments = table(1);
     [arguments setAddress:word.gpuAddress atIndex:0];
+    uint64_t firstFrameSize = 0;
     for (uint64_t frame = 1; frame <= 600; frame++) {
         if (frame > 3) require([frames waitUntilSignaledValue:frame - 3 timeoutMS:5000], @"frame %llu never ends", frame - 3);
-        [allocators[frame % 3] reset];
-        [commands beginCommandBufferWithAllocator:allocators[frame % 3]];
+        id<MTL4CommandAllocator> allocator = allocators[frame % 3];
+        [allocator reset];
+        [commands beginCommandBufferWithAllocator:allocator];
         id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
         [encoder barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         [encoder setComputePipelineState:state];
@@ -232,11 +236,18 @@ CASE("metal4.frames-in-flight") {
         [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [encoder endEncoding];
         [commands endCommandBuffer];
+        if (frame == 1) {
+            firstFrameSize = allocator.allocatedSize;
+            expect(firstFrameSize > 0, @"the allocator holds %llu bytes after encoding a frame", firstFrameSize);
+        }
         [metal4().queue commit:&commands count:1];
         [metal4().queue signalEvent:frames value:frame];
     }
     require([frames waitUntilSignaledValue:600 timeoutMS:5000], @"the last frame never ends");
     expect(*contents<uint32_t>(word) == 600, @"%u of 600 frames took effect", *contents<uint32_t>(word));
+    for (id<MTL4CommandAllocator> allocator : allocators)
+        expect(allocator.allocatedSize > 0 && allocator.allocatedSize <= firstFrameSize * 2,
+               @"an allocator grew to %llu bytes over 600 frames (first frame %llu)", allocator.allocatedSize, firstFrameSize);
 }
 
 CASE("metal4.feedback") {

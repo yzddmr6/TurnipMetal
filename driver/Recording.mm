@@ -10,7 +10,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
 }
 
-Recording::Recording(AdrenoDevice *device) : device(device) { upkeep.begin(device); }
+Recording::Recording(AdrenoDevice *device, std::shared_ptr<BlockPool> pool) : device(device) { upkeep.begin(device, std::move(pool)); }
 Recording::~Recording() = default;
 
 VkCommandBuffer Recording::commands() {

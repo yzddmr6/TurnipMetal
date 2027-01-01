@@ -65,12 +65,12 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
     [super beginCommandBufferWithAllocator:allocator];
     [self clearMLCommandEncoderList];                  // of the last commit
-    _recorded = std::make_unique<Recorded>(_device);
+    _recorded = std::make_unique<Recorded>(_device, ((AdrenoCommandAllocator *)allocator)->_pool);
 }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator options:(MTL4CommandBufferOptions *)options {
     [super beginCommandBufferWithAllocator:allocator options:options];
     [self clearMLCommandEncoderList];
-    _recorded = std::make_unique<Recorded>(_device);
+    _recorded = std::make_unique<Recorded>(_device, ((AdrenoCommandAllocator *)allocator)->_pool);
 }
 - (void)endCommandBuffer {}
 
@@ -140,7 +140,18 @@ REFUSED_OBJECT(sampledRenderCommandEncoderWithDescriptor:(MTL4RenderPassDescript
 
 @end
 
-// Each recording has its own memory, which goes back when the GPU is done with it.
-@implementation AdrenoCommandAllocator
-- (uint64_t)allocatedSize { return 0; }
+// Each allocator keeps its own argument blocks, which return to it once the GPU is done with them.
+@implementation AdrenoCommandAllocator {
+    AdrenoDevice *__unsafe_unretained _device;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4CommandAllocatorDescriptor *)descriptor {
+    if (!(self = [super initWithDevice:device descriptor:descriptor])) return nil;
+    _device = (AdrenoDevice *)device;
+    _pool = std::make_shared<BlockPool>();
+    return self;
+}
+- (void)dealloc {
+    if (_pool && _device) _pool->close(_device->_gpu);
+}
+- (uint64_t)allocatedSize { return _pool ? _pool->allocatedBytes() : 0; }
 @end

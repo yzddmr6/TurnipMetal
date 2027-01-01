@@ -127,7 +127,7 @@ apple7 = [
   { name = "Floating-point atomics", status = "tested", cases = ["compute.float-atomics"] },
   { name = "Fragment visibility count accumulation", status = "tested", cases = ["fragment.visibility-results-add-up", "metal4.visibility-results-add-up"] },
   { name = "Argument tables", status = "tested", cases = ["metal4.tables-as-they-are-at-each-draw", "metal4.pictures-in-a-table", "metal4.vertices-by-address"] },
-  { name = "Command allocators", status = "partial", cases = ["metal4.frames-in-flight"], en = "allocatedSize always answers 0.", zh = "allocatedSize 总是返回 0。" },
+  { name = "Command allocators", status = "tested", cases = ["metal4.frames-in-flight"] },
   { name = "Decoupled command queues and command buffers", status = "tested", cases = ["metal4.order", "metal4.events", "metal4.feedback", "metal4.pass-in-parts", "metal4.frames-in-flight"] },
   { name = "Texture view pools", status = "tested", cases = ["view-pools.read", "view-pools.written", "view-pools.copied"] },
   { name = "Command barriers", status = "tested", cases = ["metal4.order", "metal4.order-of-passes"] },

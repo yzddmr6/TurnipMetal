@@ -2,6 +2,8 @@
 #pragma once
 #import "Memory.h"
 
+#include <memory>
+#include <os/lock.h>
 #include <span>
 #include <vector>
 
@@ -11,6 +13,26 @@ NS_ASSUME_NONNULL_BEGIN
 struct ArgumentBlock {
     adreno::Allocation memory;
     bool isOfGpu() const { return memory.memory; }
+};
+
+// The blocks kept by one MTL4CommandAllocator, reused across its command buffers and returned to the global pool once it is gone.
+class BlockPool {
+public:
+    BlockPool() = default;
+    ~BlockPool() = default;
+    BlockPool(const BlockPool &) = delete;
+
+    ArgumentBlock take(adreno::Device *gpu, size_t bytes);
+    void give(adreno::Device *gpu, ArgumentBlock block);
+    void close(adreno::Device *gpu);
+    void transfer(int64_t delta);
+    uint64_t allocatedBytes() const;
+
+private:
+    mutable os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
+    std::vector<ArgumentBlock> _idle;
+    uint64_t _bytes = 0;                               // of GPU blocks currently in use or idle here
+    bool _closed = false;
 };
 
 struct Slice {
@@ -24,7 +46,8 @@ public:
     Upkeep() : _serial(nextSerial()) {}
     ~Upkeep() { release(); }
     Upkeep(const Upkeep &) = delete;
-    void begin(AdrenoDevice *device) { _device = device; }   // before anything else
+    void begin(AdrenoDevice *device, std::shared_ptr<BlockPool> pool = {});   // before anything else
+    const std::shared_ptr<BlockPool> &pool() const { return _pool; }
 
     void retain(AdrenoResource *_Nullable resource) { if (resource) retain(resource, resource->_retainer); }
     void retain(id object, std::atomic<uint64_t> &retainer) {
@@ -48,6 +71,7 @@ private:
     static uint64_t nextSerial();
 
     AdrenoDevice *__unsafe_unretained _Nullable _device = nil;
+    std::shared_ptr<BlockPool> _pool;
     uint64_t _serial;
     std::vector<id> _objects;
     std::vector<ArgumentBlock> _blocks;

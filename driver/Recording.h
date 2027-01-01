@@ -27,7 +27,7 @@ struct Segment {
 
 class Recording {
 public:
-    explicit Recording(AdrenoDevice *device);
+    explicit Recording(AdrenoDevice *device, std::shared_ptr<BlockPool> pool = {});
     ~Recording();
 
     VkCommandBuffer commands();                        // to record in, outside any render pass

@@ -29,7 +29,7 @@
     if (!_pass->make((MTLRenderPassDescriptor *)descriptor, &problem))
         _recording->fail([@"renderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     // A part of a longer pass may end up in another command buffer's recording.
-    _part->upkeep.begin(_recording->device);
+    _part->upkeep.begin(_recording->device, _recording->upkeep.pool());
     _draws = std::make_unique<Draws>(*_recording, *_pass, *_part, options ? _part->upkeep : _recording->upkeep);
     return self;
 }

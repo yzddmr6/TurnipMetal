@@ -16,7 +16,7 @@ struct OpenPass {
 };
 
 struct Recorded {
-    explicit Recorded(AdrenoDevice *device) : recording(std::make_unique<Recording>(device)) {}
+    explicit Recorded(AdrenoDevice *device, std::shared_ptr<BlockPool> pool = {}) : recording(std::make_unique<Recording>(device, std::move(pool))) {}
 
     std::unique_ptr<Recording> recording;
     OpenPass head, tail;                               // what resumes an earlier command buffer's pass, and what a later one resumes
@@ -31,7 +31,10 @@ struct Recorded {
 }
 @end
 
-@interface AdrenoCommandAllocator : _MTL4CommandAllocator <MTL4CommandAllocatorSPI>
+@interface AdrenoCommandAllocator : _MTL4CommandAllocator <MTL4CommandAllocatorSPI> {
+@public
+    std::shared_ptr<BlockPool> _pool;
+}
 @end
 
 NS_ASSUME_NONNULL_END
