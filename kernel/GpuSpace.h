@@ -55,8 +55,16 @@ public:
     bool dead() const {return dead_;}
 
 private:
-    enum : size_t {MaxChunks=256};
-    struct Chunk {uint64_t physical;unsigned char *cpu;size_t bytes;GpuMemory memory;};
+    enum : size_t {MaxChunks=2048,TableBucketBits=12,TableBuckets=size_t(1)<<TableBucketBits};
+    enum : uint32_t {NoPage=UINT32_MAX};
+    /* 128 KiB + 2047 x 256 KiB = 511.875 MiB (old: 510.125 MiB). 4096 buckets (16 KiB) keep an 11.5 GiB space (~23 MiB tables) near load 1.4. */
+    struct TablePage {uint64_t physical;uint32_t offset;uint32_t next;};   /* pure integer POD for IONewDataShareable */
+    struct Chunk {unsigned char *cpu;TablePage *pages;GpuMemory memory;};
+    static_assert(MaxChunks<0xffffu && sizeof(TablePage)==16);
+    static constexpr size_t tableBucket(uint64_t physical)
+    {
+        return size_t(((physical/GpuPageSize)*UINT64_C(0x9e3779b97f4a7c15))>>(64-TableBucketBits));
+    }
     GpuMutex lock_,grow_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
@@ -65,6 +73,7 @@ private:
     uint64_t taken_=0;                                 /* bytes of the ranges */
     uint64_t hint_=0;                                  /* nothing free in the pool below it */
     Chunk *chunks_=nullptr;
+    uint32_t *buckets_=nullptr;                        /* TableBuckets heads of packed (chunk<<16|page) in shareable data */
     size_t chunk_count_=0,free_pages_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */
     GpuWalker walker_{};

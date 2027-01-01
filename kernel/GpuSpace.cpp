@@ -3,6 +3,15 @@
 #include <IOKit/IOLib.h>
 #include <string.h>
 
+/* Keep page-table lookup metadata in the shareable data heap, as GpuMemory.cpp does: the private heap can run out. */
+#ifndef GPU_HOST_TEST
+#define NEW_TABLE_DATA(type,count) IONewDataShareable(type,count)
+#define DELETE_TABLE_DATA(p,type,count) IODeleteDataShareable(p,type,count)
+#else
+#define NEW_TABLE_DATA(type,count) IONewData(type,count)
+#define DELETE_TABLE_DATA(p,type,count) IODeleteData(p,type,count)
+#endif
+
 namespace {
 enum : uint64_t {PoolAlign=0x10000,Line=UINT64_C(1)<<32};
 constexpr uint64_t alignUp(uint64_t v,uint64_t a) {return (v+a-1)&~(a-1);}
@@ -47,11 +56,13 @@ int laterRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
 
 volatile uint64_t *GpuSpace::tableCpu(void *cookie,uint64_t physical)
 {
+    if(physical%GpuPageSize)return nullptr;
     const auto *s=static_cast<const GpuSpace *>(cookie);
-    for(size_t i=0;i<s->chunk_count_;++i) {
-        const Chunk &c=s->chunks_[i];
-        if(physical>=c.physical && physical-c.physical<c.bytes && !(physical%GpuPageSize))
-            return reinterpret_cast<volatile uint64_t *>(c.cpu+(physical-c.physical));
+    for(uint32_t id=s->buckets_[tableBucket(physical)];id!=NoPage;) {
+        const Chunk &c=s->chunks_[id>>16];
+        const TablePage &p=c.pages[id&0xffffu];
+        if(p.physical==physical)return reinterpret_cast<volatile uint64_t *>(c.cpu+p.offset);
+        id=p.next;
     }
     return nullptr;
 }
@@ -85,22 +96,52 @@ int GpuSpace::tablePublish(void *,volatile uint64_t *,size_t)
 IOReturn GpuSpace::addChunk(size_t bytes)
 {
     if(chunk_count_==MaxChunks)return kIOReturnNoResources;
-    Chunk &c=chunks_[chunk_count_];                    /* only growers get here, under grow_ */
-    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,true);
+    const size_t chunk_idx=chunk_count_;
+    Chunk &c=chunks_[chunk_idx];                       /* only growers get here, under grow_ */
+    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,false);
     if(status)return status;
-    c.physical=c.memory.spans()[0].physical;c.cpu=static_cast<unsigned char *>(c.memory.mapping());c.bytes=bytes;
+    const size_t page_count=bytes/GpuPageSize;
+    TablePage *const pages=NEW_TABLE_DATA(TablePage,page_count);
+    if(!pages) {c.memory.release();return kIOReturnNoMemory;}
+    unsigned char *const cpu=static_cast<unsigned char *>(c.memory.mapping());
+    const GpuSpan *raw=c.memory.spans();
+    uint64_t local_head=0;
+    volatile uint64_t *local_tail=nullptr;
+    size_t p=0;
+    for(size_t i=0;i<c.memory.spanCount();++i) {
+        for(size_t off=0;off<raw[i].bytes;off+=GpuPageSize) {
+            const uint64_t phys=raw[i].physical+off;
+            pages[p++]={phys,uint32_t(raw[i].offset+off),NoPage};
+            auto *const page=reinterpret_cast<volatile uint64_t *>(cpu+raw[i].offset+off);
+            *page=local_head;
+            if(!local_tail)local_tail=page;
+            local_head=phys;
+        }
+    }
+    c.cpu=cpu;c.pages=pages;
     GpuHeld held(lock_);
+    for(size_t i=0;i<page_count;++i) {
+        uint32_t &head=buckets_[tableBucket(pages[i].physical)];
+        pages[i].next=head;
+        head=(uint32_t(chunk_idx)<<16)|uint32_t(i);
+    }
+    *local_tail=free_head_;
+    free_head_=local_head;
+    __atomic_store_n(&free_pages_,free_pages_+page_count,__ATOMIC_RELAXED);
     ++chunk_count_;
-    for(size_t at=bytes;at;at-=GpuPageSize)tableRelease(this,c.physical+at-GpuPageSize,nullptr);
     return kIOReturnSuccess;
 }
-/* Outside lock_, which every submission takes: contiguous memory can take long to find. */
+/* Outside lock_, which every submission takes. Non-contiguous chunks avoid multi-megabyte contiguous requests. */
 IOReturn GpuSpace::grow(size_t pages)
 {
     GpuHeld held(grow_);
     while(__atomic_load_n(&free_pages_,__ATOMIC_RELAXED)<pages) {
         IOReturn status=kIOReturnNoMemory;
-        for(size_t bytes=chunk_count_?size_t(2)<<20:size_t(128)<<10;status && bytes>=size_t(128)<<10;bytes/=4)status=addChunk(bytes);
+        const size_t start=chunk_count_?size_t(256)<<10:size_t(128)<<10;
+        for(size_t bytes=start;status && bytes>=size_t(64)<<10;bytes/=2) {
+            status=addChunk(bytes);
+            if(status==kIOReturnNoResources)break;
+        }
         if(status)return status;
     }
     return kIOReturnSuccess;
@@ -112,9 +153,15 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
 {
     if(chunks_)return kIOReturnBusy;
     if(!lock_.init() || !grow_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
+    if(!(buckets_=NEW_TABLE_DATA(uint32_t,TableBuckets))) {delete[] chunks_;chunks_=nullptr;return kIOReturnNoMemory;}
+    for(size_t i=0;i<TableBuckets;++i)buckets_[i]=NoPage;
     config_=config;hint_=config.pool_start;
     IOReturn status=grow(1);
-    if(status)return status;
+    if(status) {
+        DELETE_TABLE_DATA(buckets_,uint32_t,TableBuckets);buckets_=nullptr;
+        delete[] chunks_;chunks_=nullptr;
+        return status;
+    }
     const ArmSmmu4KPagedConfig kit={config.input_bits,config.output_bits,0,config.bytes};
     const ArmSmmu4KPagedPages pages={this,tableAllocate,tableRelease,tableCpu,tablePublish,nullptr};
     if(ArmSmmu4KPagedInit(&space_,&kit,&pages))return kIOReturnBadArgument;

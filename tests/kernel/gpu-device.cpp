@@ -1470,6 +1470,56 @@ static void clocks()
     }
 }
 
+/* Growth chunks after prepare() must be non-contiguous with scattered physical pages, and hash lookup/release must survive growth and reuse. */
+static void scatterPageTables()
+{
+    Rig rig;
+    const size_t before_wirings=Pages::wirings.size();
+    const uint64_t before_table_bytes=rig.space.tableBytes();
+    constexpr size_t Count=256;
+    constexpr uint64_t Stride=UINT64_C(2)<<20,Base=UINT64_C(1)<<30;
+    std::vector<GpuRange> ranges(Count);
+    std::vector<std::unique_ptr<GpuMemory>> mems;
+    mems.reserve(Count);
+    for(size_t i=0;i<Count;++i) {
+        auto m=std::make_unique<GpuMemory>();
+        CHECK(!m->allocate(Page,36,false));
+        CHECK(!rig.space.reserveAt(&ranges[i],Base+i*Stride,Page));
+        CHECK(!rig.space.map(&ranges[i],*m,{ArmSmmu4KRead,true}));
+        CHECK(rig.reach(ranges[i].iova)==m->spans()[0].physical);
+        mems.push_back(std::move(m));
+    }
+    size_t table_chunks=0,scattered_gaps=0;
+    for(size_t i=before_wirings;i<Pages::wirings.size();++i) {
+        const Pages &p=*Pages::wirings[i];
+        if(p.physical.size()>1) {
+            CHECK(!p.contiguous);
+            for(size_t j=1;j<p.physical.size();++j)
+                if(p.physical[j]!=p.physical[j-1]+Page)++scattered_gaps;
+            ++table_chunks;
+        }
+    }
+    const uint64_t grown_table_bytes=rig.space.tableBytes();
+    CHECK(table_chunks>0 && scattered_gaps>0 && grown_table_bytes>before_table_bytes && !rig.space.dead());
+    for(size_t i=0;i<Count;++i)
+        CHECK(rig.reach(ranges[i].iova)==mems[i]->spans()[0].physical);
+
+    /* Unmap clears every translation; remapping with swapped backing must reuse freed table pages with no extra growth. */
+    for(GpuRange &r:ranges)rig.space.release(&r);
+    for(size_t i=0;i<Count;++i)
+        CHECK(!rig.reach(Base+i*Stride));
+    for(size_t i=0;i<Count;++i) {
+        const auto &m=*mems[Count-1-i];
+        CHECK(!rig.space.reserveAt(&ranges[i],Base+i*Stride,Page));
+        CHECK(!rig.space.map(&ranges[i],m,{ArmSmmu4KRead,true}));
+        CHECK(rig.reach(ranges[i].iova)==m.spans()[0].physical);
+    }
+    CHECK(rig.space.tableBytes()==grown_table_bytes);
+    for(GpuRange &r:ranges)rig.space.release(&r);
+    for(auto &m:mems)m->release();
+    CHECK(!rig.space.dead());
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -1478,6 +1528,7 @@ int main()
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
     waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
+    scatterPageTables();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;
