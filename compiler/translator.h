@@ -159,6 +159,7 @@ public:
     // imageblock.cpp
     bool inPass() const { return isTile() || entry.stage == shader::Stage::Fragment; }
     nir_def *tileThread();                             // thread_index_in_threadgroup of a tile function
+    const llvm::CallInst *sharedSlice(const llvm::Instruction &terminator);             // the write behind it that all threads do together
     nir_def *tileWords(uint32_t offset, unsigned words);                  // of the pass's shader::Tiles
     nir_def *pixel();                                  // of the pass, a fragment's own
     nir_def *tile();                                   // of the pass, that the function runs in

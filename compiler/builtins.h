@@ -21,6 +21,13 @@ struct Call {
 
 Value emitBuiltin(Translator &, const llvm::CallInst &, llvm::StringRef name);
 
+// What a call of air.wg.barrier or air.simdgroup.barrier asks for: which threads wait, and who sees what was done to which memories.
+struct Barrier {
+    mesa_scope threads, memory;
+    nir_variable_mode modes;
+};
+Barrier barrierOf(const Call &);
+
 // from and to: 'u', 's' or 'f'. A one-bit integer is a NIR boolean.
 nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bits);
 nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to);        // bfloat is 16 bits of integer

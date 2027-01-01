@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Tile functions, and their imageblocks."""
+import itertools
 import struct
 import unittest
 
 import air
 import lab
-from test_stages import RGBA32F, SIZE, Target, draw, fragment
+from test_stages import RGBA32F, SIZE, Target, draw, fragment, machine_code
 
 RGBA8, RGBA8UI, R16UI, RGBA16SI, RGBA32UI, RGBA32SI, WIDE, HIGH, TILE = 37, 41, 74, 96, 107, 108, 64, 48, 16
 PACKED = (2, 4, 6, 8)                                  # R4G4B4A4, R5G6B5, R5G5B5A1, A1R5G5B5
@@ -330,9 +331,9 @@ class Explicit(unittest.TestCase):
     """The imageblock of a compute function, whose layout the function gives."""
     DECLARATIONS = '''%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
 %P = type { <4 x half>, float, i32 }
-declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
-declare i16 @air.get_imageblock_width()
-declare i16 @air.get_imageblock_height()
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16) memory(read)
+declare i16 @air.get_imageblock_width() memory(none)
+declare i16 @air.get_imageblock_height() memory(none)
 declare void @air.wg.barrier(i32, i32)
 declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
 declare void @air.write_imageblock_slice_to_texture_2d.f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i32>, i32, i1, i32)
@@ -344,8 +345,8 @@ declare void @air.write_imageblock_slice_to_texture_2d_array.i16.i32(ptr addrspa
               '!"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3',
               '!"air.thread_position_in_threadgroup"', '!"air.threadgroup_position_in_grid"', '!"air.thread_index_in_threadgroup"']
 
-    def source(self):
-        """Threads of 8x4 fill an imageblock of 16x8, four pixels each; after the barrier one of them writes the slices."""
+    def filled(self):
+        """Threads of 8x4 fill an imageblock of 16x8, four pixels each."""
         fill = '''%x = extractelement <2 x i16> %at, i32 0
 %y = extractelement <2 x i16> %at, i32 1
 store i32 77, ptr addrspace(3) %apart
@@ -371,7 +372,20 @@ store float %f{n}, ptr addrspace(4) %q{n}
 %r{n} = getelementptr %P, ptr addrspace(4) %p{n}, i32 0, i32 2
 store i32 %w{n}, ptr addrspace(4) %r{n}
 '''
-        body = fill + '''call void @air.wg.barrier(i32 10, i32 1)
+        return fill
+
+    def function(self, body):
+        return air.assemble(self.text(body))
+
+    def text(self, body):
+        parameters = ['%"struct.metal::_imageblock_base" %block', *(f'ptr addrspace(1) %t{n}' for n in range(3)), 'ptr addrspace(1) %out', 'ptr addrspace(3) %apart',
+                      '<2 x i16> %at', '<2 x i16> %group', 'i32 %thread']
+        metadata = ', '.join(f'!{{i32 {n}, {m}}}' for n, m in enumerate(self.INPUTS))
+        return f'{self.DECLARATIONS}\ndefine void @k({", ".join(parameters)}) {{\n{body}\nret void\n}}\n!air.kernel = !{{!0}}\n!0 = !{{ptr @k, !{{}}, !{{{metadata}}}}}\n'
+
+    def source(self):
+        """After the barrier one of the threads writes the slices."""
+        return self.function(self.filled() + '''call void @air.wg.barrier(i32 10, i32 1)
 %one = icmp eq i32 %thread, 5
 br i1 %one, label %write, label %done
 write:
@@ -392,11 +406,7 @@ call void @air.write_imageblock_slice_to_texture_2d_array.i16.i32(ptr addrspace(
 %sum = add i32 %kept, %h
 store i32 %sum, ptr addrspace(1) %out
 br label %done
-done:'''
-        parameters = ['%"struct.metal::_imageblock_base" %block', *(f'ptr addrspace(1) %t{n}' for n in range(3)), 'ptr addrspace(1) %out', 'ptr addrspace(3) %apart',
-                      '<2 x i16> %at', '<2 x i16> %group', 'i32 %thread']
-        metadata = ', '.join(f'!{{i32 {n}, {m}}}' for n, m in enumerate(self.INPUTS))
-        return air.assemble(f'{self.DECLARATIONS}\ndefine void @k({", ".join(parameters)}) {{\n{body}\nret void\n}}\n!air.kernel = !{{!0}}\n!0 = !{{ptr @k, !{{}}, !{{{metadata}}}}}\n')
+done:''')
 
     def test_threads_fill_it_and_one_writes_its_slices(self):
         nir, header = lab.compile(self.source(), lab.COMPUTE)
@@ -414,6 +424,66 @@ done:'''
         self.assertEqual(77 + 8, air.unpack('i32', out.bytes())[0])
         with self.assertRaisesRegex(lab.Refused, 'dispatches of indirect command buffers'):
             lab.compile(self.source(), lab.COMPUTE, takes_commands=True)
+
+    def test_the_slice_that_the_first_thread_is_to_write(self):
+        """All threads write it together. The function ends there, or they go on behind a barrier and use the imageblock for something else."""
+        again = ''.join(f'store <4 x half> zeroinitializer, ptr addrspace(4) %p{n}\n' for n in range(4))
+        conditions = ('%nothing = or i16 %x, %y\n%one = icmp eq i16 %nothing, 0', '%one = icmp eq i32 %thread, 0')
+        for condition, behind in itertools.product(conditions, ('', 'call void @air.wg.barrier(i32 8, i32 1)\n' + again)):
+            with self.subTest(condition=condition, behind=behind):
+                nir, header = lab.compile(self.function(f'''{self.filled()}call void @air.wg.barrier(i32 8, i32 1)
+{condition}
+br i1 %one, label %write, label %done
+write:
+%gx = extractelement <2 x i16> %group, i32 0
+%tx = shl i16 %gx, 4
+%corner = insertelement <2 x i16> zeroinitializer, i16 %tx, i32 0
+%first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
+call void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1) %t0, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %corner, i16 0, i1 false, i32 2)
+br label %done
+done:
+{behind}'''), lab.COMPUTE)
+                heap = lab.Heap()
+                slot = heap.texture(1, RGBA32F, 16, 32, 8)
+                lab.upload(slot, bytes(32 * 8 * 16))
+                lab.dispatch(nir, header, lab.record(header, heap, {}, {0: slot}, threadgroup={0: 4}, imageblock=(16, 8)), (2, 1, 1), (8, 4, 1))
+                self.assertEqual([(x % 16, y, 2, 3) for y in range(8) for x in range(32)], air.unpack('<4 x float>', lab.download(slot, 32 * 8 * 16)))
+
+    def test_who_writes_a_slice(self):
+        """All threads, a part each in one loop, where the function shows that it makes no difference. Otherwise one thread, row by row in two."""
+        barrier = 'call void @air.wg.barrier(i32 {}, i32 5, i32 1)\n'.format
+        nothing, threadgroup, imageblock = map(barrier, (0, 2, 8))
+        again = 'store <4 x half> zeroinitializer, ptr addrspace(4) %p0\n'
+        read = '%old = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %t0, <2 x i32> zeroinitializer, i32 0, i32 3)\n'
+        usual = {'front': imageblock, 'condition': '%one = icmp eq i32 %thread, 0', 'column': '%gx', 'too': '', 'behind': ''}
+        core_animation = '%yy = zext i16 %y to i32\n%xx = zext i16 %x to i32\n%row = mul i32 %yy, 8\n%n = add i32 %row, %xx\n%one = icmp eq i32 %n, 0'
+        for loops, change in ((1, {}), (1, {'condition': core_animation}),
+                              (1, {'condition': '%zeroes = icmp eq <2 x i16> %at, zeroinitializer\n%one = call i1 @air.all.v2i1(<2 x i1> %zeroes)'}),
+                              (1, {'behind': imageblock + again}),
+                              (2, {'condition': '%one = icmp eq i32 %thread, 5'}),                          # another thread
+                              (2, {'column': '%x'}),                                                        # which has its own place for it
+                              (2, {'front': imageblock + again}), (2, {'behind': again}),                   # what it writes may change meanwhile
+                              (1, {'front': read + imageblock}), (2, {'front': imageblock + read}),         # and what the first thread read before it wrote
+                              (2, {'front': imageblock + '%old = load i32, ptr addrspace(1) %out\n'}), (2, {'too': again}),
+                              (2, {'front': nothing}), (2, {'front': threadgroup}), (2, {'behind': threadgroup + again}),     # barriers of too little
+                              (2, {'front': f'{imageblock}%away = icmp eq i32 %thread, 3\nbr i1 %away, label %done, label %here\nhere:\n'})):     # not all are there
+            with self.subTest(**change):
+                form = usual | change
+                text = self.text(f'''{self.filled()}{form['front']}{form['condition']}
+br i1 %one, label %write, label %done
+write:
+%gx = extractelement <2 x i16> %group, i32 0
+%tx = shl i16 {form['column']}, 4
+%corner = insertelement <2 x i16> zeroinitializer, i16 %tx, i32 0
+%first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
+call void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1) %t0, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %corner, i16 0, i1 false, i32 2)
+{form['too']}br label %done
+done:
+{form['behind']}''').replace('@air.wg.barrier(i32, i32)', '@air.wg.barrier(i32, i32, i32)').replace('"air.write"', '"air.read_write"')
+                text += '''declare i1 @air.all.v2i1(<2 x i1>) memory(none)
+declare <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32, i32) memory(argmem: read)
+'''
+                self.assertEqual(loops, machine_code(text).split('Native code')[0].split('@preamble_end_ir3')[-1].count('loop {'))
 
 
 class Shared(unittest.TestCase):

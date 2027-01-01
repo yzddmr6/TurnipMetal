@@ -314,6 +314,52 @@ kernel void run(imageblock<Pixel, imageblock_layout_explicit> block, texture2d<h
     });
 }
 
+CASE("compute.imageblock-slices") {
+    // The first thread writes a slice, as Core Animation's shaders have it, at the end of the function or in front of a barrier behind which
+    // all of them fill the imageblock anew. Every texel has to come from the block as it was, also where a threadgroup has fewer threads.
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+struct Pixel { half4 color; };
+using Block = imageblock<Pixel, imageblock_layout_explicit>;
+void fill(Block block, ushort2 at, ushort2 threads, half4 color) {
+    for (ushort y = at.y; y < block.get_height(); y += threads.y)
+        for (ushort x = at.x; x < block.get_width(); x += threads.x) block.data(ushort2(x, y))->color = color + half4(x, y, 0, 0);
+}
+kernel void run(Block block, texture2d<half, access::write> whole [[texture(0)]], texture2d<half, access::write> part [[texture(1)]],
+                ushort2 at [[thread_position_in_threadgroup]], ushort2 threads [[threads_per_threadgroup]],
+                ushort2 group [[threadgroup_position_in_grid]]) {
+    const ushort2 corner = group * ushort2(block.get_width(), block.get_height());
+    fill(block, at, threads, half4(0, 0, group.x, group.y));
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    if (all(at == ushort2(0))) whole.write(block.slice(block.data(ushort2(0))->color), corner);
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    fill(block, at, threads, half4(100, 100, 7, 8));
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    if ((at.x | at.y) == 0) part.write(block.slice(block.data(ushort2(0))->color, ushort2(5, 3)), corner + 1);
+}
+)metal");
+    for (int side : {8, 32, 16}) {                         // the first has the size of the threadgroup
+        const int wide = 4 * side, high = 3 * side;
+        MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatRGBA16Float, NSUInteger(wide), NSUInteger(high), anyUse);
+        id<MTLTexture> whole = texture(descriptor), part = texture(descriptor);
+        fill(part, std::vector<uint64_t>(size_t(wide * high)).data(), 8);
+        compute(^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setComputePipelineState:state];
+            [encoder setTexture:whole atIndex:0];
+            [encoder setTexture:part atIndex:1];
+            if (side > 8) [encoder setImageblockWidth:NSUInteger(side) height:NSUInteger(side)];
+            [encoder dispatchThreads:MTLSizeMake(3 * 8 + 5, 2 * 8 + 3, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        });
+        expectPixels(whole, [NSString stringWithFormat:@"all of %d by %d pixels", side, side], ^Color(int x, int y) {
+            return {float(x % side), float(y % side), float(x / side), float(y / side)};
+        });
+        expectPixels(part, [NSString stringWithFormat:@"a part of %d by %d pixels", side, side], ^Color(int x, int y) {
+            const int inX = x % side - 1, inY = y % side - 1;
+            if (inX < 0 || inX >= 5 || inY < 0 || inY >= 3) return {0, 0, 0, 0};
+            return {float(100 + inX), float(100 + inY), 7, 8};
+        });
+    }
+}
+
 CASE("compute.barriers-in-a-threadgroup") {
     // A ring: each round every thread adds what its neighbour had the round before.
     id<MTLComputePipelineState> state = kernel(@R"metal(

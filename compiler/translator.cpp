@@ -286,7 +286,7 @@ Value Translator::take(llvm::Type *t, const Leaves &leaves, unsigned &at) {
 
 void Translator::branch(const llvm::Instruction *t, std::unordered_map<const llvm::BasicBlock *, nir_block *> &blocks, nir_block *after) {
     if (auto *br = dyn_cast<llvm::BranchInst>(t)) {
-        if (br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1))
+        if (br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1) && !sharedSlice(*br))
             nir_goto_if(&b, blocks[br->getSuccessor(0)], def(br->getCondition()), blocks[br->getSuccessor(1)]);
         else nir_goto(&b, blocks[br->getSuccessor(0)]);
     } else if (auto *sw = dyn_cast<llvm::SwitchInst>(t)) {

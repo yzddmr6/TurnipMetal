@@ -398,14 +398,27 @@ Value writeSlice(const Call &c) {
     nir_def *corner = texelCoordinate(c, s, o), *level = isZero(o.peek()) ? nullptr : o.index();
     Image i = image(c, s, corner, level);
     corner = i.coordinate;
-    // One thread calls it for all of the threadgroup.
-    c.t.repeat(size[1], [&](nir_def *y) {
-        c.t.repeat(size[0], [&](nir_def *x) {
-            auto *member = nir_build_deref_cast(b, block.at(b, nir_vec2(b, x, y), nir_imm_int(b, 0)), block.mode, c.t.stored(type), 0);
-            i.coordinate = nir_iadd(b, corner, nir_pad_vector_imm_int(b, nir_vec2(b, x, y), 0, 4));
-            store(b, i, c.t.load(member, type, 0).def, numberOf(c, type));
+    auto copy = [&](nir_def *x, nir_def *y) {
+        auto *member = nir_build_deref_cast(b, block.at(b, nir_vec2(b, x, y), nir_imm_int(b, 0)), block.mode, c.t.stored(type), 0);
+        i.coordinate = nir_iadd(b, corner, nir_pad_vector_imm_int(b, nir_vec2(b, x, y), 0, 4));
+        store(b, i, c.t.load(member, type, 0).def, numberOf(c, type));
+    };
+    const auto *before = c.call.getParent()->getSinglePredecessor();
+    if (before && c.t.sharedSlice(*before->getTerminator()) == &c.call) {
+        // The texels are numbered row by row. Each thread has that of its own number, and every one as many farther on as there are threads.
+        nir_def *threads = c.t.systemValue("threads_per_threadgroup"), *texels = nir_imul(b, size[0], size[1]);
+        nir_def *step = nir_imul(b, nir_imul(b, nir_channel(b, threads, 0), nir_channel(b, threads, 1)), nir_channel(b, threads, 2));
+        auto *next = nir_local_variable_create(b->impl, glsl_uint_type(), "texel");
+        nir_store_var(b, next, c.t.systemValue("thread_index_in_threadgroup"), 1);
+        c.t.repeatWhile([&] { return nir_ult(b, nir_load_var(b, next), texels); }, [&] {
+            nir_def *texel = nir_load_var(b, next);
+            copy(nir_umod(b, texel, size[0]), nir_udiv(b, texel, size[0]));
+            nir_store_var(b, next, nir_iadd(b, texel, step), 1);
         });
-    });
+        return {};
+    }
+    // One thread calls it for all of the threadgroup.
+    c.t.repeat(size[1], [&](nir_def *y) { c.t.repeat(size[0], [&](nir_def *x) { copy(x, y); }); });
     return {};
 }
 

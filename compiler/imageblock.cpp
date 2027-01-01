@@ -3,6 +3,10 @@
 // reach the attachments there.
 #include "builtins.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/CFG.h>
+
 #include "compiler/nir/nir_format_convert.h"
 #include "util/format/u_format.h"
 #include "vk_format.h"
@@ -281,6 +285,127 @@ Value imageblockSize(const Call &c) {
     const bool height = c.name == "get_imageblock_height";
     nir_def *size = c.t.isTile() ? c.t.tileWords(offsetof(shader::Tiles, size) + 4 * height, 1) : PixelBlock(c.t).size[height];
     return {c.t.fit(size, c.call.getType())};
+}
+
+// ---- slices that all threads write
+
+// Metal has one thread write a slice of the imageblock, for all of the threadgroup:
+//     threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+//     if (all(position_in_threadgroup == 0)) image.write(block.slice(...), corner);
+// That is one texel after another while the other threads wait. They take a part each where the function shows that all of them are there, that
+// each knows what the first would write, and that nothing changes it meanwhile.
+
+namespace {
+
+// Whether the threads of the threadgroup wait for each other there, and then see what any of them did to the imageblock and to images.
+bool isBarrier(Translator &t, const llvm::Instruction &i) {
+    auto *call = dyn_cast<llvm::CallInst>(&i);
+    if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "air.wg.barrier") return false;
+    const auto [threads, memory, modes] = barrierOf({t, *call, "wg.barrier"});
+    constexpr unsigned both = nir_var_mem_shared | nir_var_image;
+    return threads == SCOPE_WORKGROUP && memory >= SCOPE_WORKGROUP && (modes & both) == both;
+}
+
+bool isOfImageblock(const llvm::CallInst &call) {
+    auto *f = call.getCalledFunction();
+    return f && llvm::is_contained({"air.imageblock_data", "air.get_imageblock_width", "air.get_imageblock_height"}, f->getName());
+}
+
+// Whether it writes memory, or reads some that the slice may go to: a texture's, or a buffer's that a texture was made from. The first thread
+// read that before it wrote.
+bool mayMeetTheSlice(const llvm::Instruction &i) {
+    if (i.mayWriteToMemory()) return true;
+    if (auto *load = dyn_cast<llvm::LoadInst>(&i)) return !llvm::is_contained({Private, Constant, Threadgroup, Imageblock}, load->getPointerAddressSpace());
+    auto *call = dyn_cast<llvm::CallInst>(&i);
+    return call && call->mayReadFromMemory() && !isOfImageblock(*call);
+}
+
+using Blocks = llvm::SmallPtrSet<const llvm::BasicBlock *, 8>;
+
+// Whether nothing that may meet the slice comes behind the last barrier on any way to the end of that block.
+bool settled(Translator &t, const llvm::BasicBlock *block, Blocks &seen) {
+    if (!seen.insert(block).second) return true;
+    for (auto &i : llvm::reverse(*block)) {
+        if (isBarrier(t, i)) return true;
+        if (mayMeetTheSlice(i)) return false;
+    }
+    return !llvm::pred_empty(block) && llvm::all_of(llvm::predecessors(block), [&](const llvm::BasicBlock *before) { return settled(t, before, seen); });
+}
+
+llvm::StringRef kindOf(const EntryPoint &entry, const llvm::Value *v) {
+    for (auto &input : entry.inputs)
+        if (input.argument == v) return input.kind();
+    return {};
+}
+
+// Whether the first thread has nothing but zeroes there, as it is made of its place in the threadgroup. KNOWN are the answers so far.
+bool isZeroForTheFirst(const EntryPoint &entry, const llvm::Value *v, llvm::SmallDenseMap<const llvm::Value *, bool> &known) {
+    if (auto *constant = dyn_cast<llvm::Constant>(v)) return constant->isNullValue();
+    if (llvm::isa<llvm::Argument>(v)) return llvm::is_contained({"thread_position_in_threadgroup", "thread_index_in_threadgroup"}, kindOf(entry, v));
+    auto *i = dyn_cast<llvm::Instruction>(v);
+    if (!i) return false;
+    if (auto [found, fresh] = known.try_emplace(v, false); !fresh) return found->second;
+    const auto operand = [&](unsigned n) { return isZeroForTheFirst(entry, i->getOperand(n), known); };
+    bool zero = false;
+    switch (i->getOpcode()) {
+    case llvm::Instruction::ExtractElement: case llvm::Instruction::ZExt: case llvm::Instruction::Trunc: case llvm::Instruction::Shl: zero = operand(0); break;
+    case llvm::Instruction::Or: case llvm::Instruction::Add: zero = operand(0) && operand(1); break;
+    case llvm::Instruction::Mul: zero = operand(0) || operand(1); break;
+    default: break;
+    }
+    return known[v] = zero;
+}
+
+bool isTrueForTheFirst(const EntryPoint &entry, const llvm::Value *condition) {
+    if (auto *compare = dyn_cast<llvm::ICmpInst>(condition)) {
+        llvm::SmallDenseMap<const llvm::Value *, bool> known;
+        return compare->getPredicate() == llvm::CmpInst::ICMP_EQ && llvm::all_of(compare->operands(), [&](const llvm::Use &side) { return isZeroForTheFirst(entry, side, known); });
+    }
+    auto *all = dyn_cast<llvm::CallInst>(condition);
+    return all && all->getCalledFunction() && all->getCalledFunction()->getName().starts_with("air.all.") && isTrueForTheFirst(entry, all->getArgOperand(0));
+}
+
+// Whether all threads of the threadgroup have the same there.
+bool isCommon(const EntryPoint &entry, const llvm::Value *v, llvm::SmallPtrSetImpl<const llvm::Value *> &known) {
+    if (llvm::isa<llvm::Constant>(v) || !known.insert(v).second) return true;
+    if (llvm::isa<llvm::Argument>(v)) return llvm::is_contained({"buffer", "indirect_buffer", "texture", "threadgroup_position_in_grid", "threadgroups_per_grid", "threads_per_grid"}, kindOf(entry, v));
+    if (auto *load = dyn_cast<llvm::LoadInst>(v)) {
+        if (load->getPointerAddressSpace() != Constant) return false;
+    } else if (auto *call = dyn_cast<llvm::CallInst>(v)) {
+        if (!isOfImageblock(*call)) return false;
+    } else if (!llvm::isa<llvm::CastInst, llvm::BinaryOperator, llvm::GetElementPtrInst, llvm::InsertElementInst, llvm::ExtractElementInst, llvm::ShuffleVectorInst>(v)) return false;
+    return llvm::all_of(llvm::cast<llvm::Instruction>(v)->operands(), [&](const llvm::Use &operand) { return isCommon(entry, operand, known); });
+}
+
+}  // namespace
+
+const llvm::CallInst *Translator::sharedSlice(const llvm::Instruction &terminator) {
+    auto *branch = dyn_cast<llvm::BranchInst>(&terminator);
+    if (entry.stage != shader::Stage::Compute || isTile() || !branch || !branch->isConditional() || branch->getFunction() != entry.function) return nullptr;
+    const llvm::BasicBlock *here = branch->getParent(), *chosen = branch->getSuccessor(0), *after = branch->getSuccessor(1);
+    if (chosen->getSinglePredecessor() != here || chosen->getSingleSuccessor() != after) return nullptr;
+
+    const llvm::CallInst *write = nullptr;
+    for (auto &i : *chosen) {
+        if (!i.mayWriteToMemory()) continue;
+        auto *call = dyn_cast<llvm::CallInst>(&i);
+        if (write || !call || !call->getCalledFunction() || !call->getCalledFunction()->getName().starts_with("air.write_imageblock_slice_to_texture_")) return nullptr;
+        write = call;
+    }
+    if (!write || !isTrueForTheFirst(entry, branch->getCondition())) return nullptr;
+
+    // What the first thread alone did is in order for it. What several did is so behind a barrier.
+    const bool ends = llvm::isa<llvm::ReturnInst>(after->front());
+    if (!ends && !isBarrier(*this, after->front())) return nullptr;
+
+    // All threads come to every barrier that one comes to, and to the end of the function if there is but one.
+    const bool meets = !ends || llvm::count_if(*entry.function, [](const llvm::BasicBlock &block) { return llvm::succ_empty(&block); }) == 1;
+    const bool fromHere = llvm::all_of(llvm::predecessors(after), [&](const llvm::BasicBlock *before) { return before == here || before == chosen; });
+    if (!llvm::any_of(*here, [&](const llvm::Instruction &i) { return isBarrier(*this, i); }) && !(meets && fromHere)) return nullptr;
+
+    Blocks seen;
+    llvm::SmallPtrSet<const llvm::Value *, 16> known;
+    return settled(*this, here, seen) && llvm::all_of(write->args(), [&](const llvm::Use &argument) { return isCommon(entry, argument, known); }) ? write : nullptr;
 }
 
 // What a fragment function takes of its pixel or leaves there. That may be a part of the layout, whose members have the same names.

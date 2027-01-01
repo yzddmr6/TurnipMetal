@@ -67,7 +67,7 @@ apple3 = [
 apple4 = [
   { name = "Cube map texture arrays", status = "tested", cases = ["texture.dimensions-read", "texture.dimensions-write"] },
   { name = "Read/write textures in functions", status = "tested", cases = ["texture.read-write-access", "blend.raster-order"] },
-  { name = "Imageblocks", status = "partial", cases = ["tile.imageblock", "tile.explicit-imageblock", "tile.samples-and-layers", "compute.imageblocks"], en = "alias_implicit_imageblock, and an explicit imageblock returned together with depth or stencil.", zh = "alias_implicit_imageblock，以及和深度或模板一起返回的显式 imageblock。", open = 67 },
+  { name = "Imageblocks", status = "partial", cases = ["tile.imageblock", "tile.explicit-imageblock", "tile.samples-and-layers", "compute.imageblocks", "compute.imageblock-slices"], en = "alias_implicit_imageblock, and an explicit imageblock returned together with depth or stencil.", zh = "alias_implicit_imageblock，以及和深度或模板一起返回的显式 imageblock。", open = 67 },
   { name = "Tile shaders", status = "partial", cases = ["tile.threadgroup-memory", "tile.reduction", "tile.same-pipeline", "tile.parallel-encoders", "tile.draws-in-a-corner", "tile.metal-4", "texture.formats-tile-function"], en = "A fragment function as the tile function. MetalFX frame interpolation needs it.", zh = "用片元函数作瓦片函数，MetalFX 插帧需要它。", open = 69 },
   { name = "Imageblock sample coverage control", status = "tested", cases = ["tile.samples-and-layers", "tile.packed-formats"] },
   { name = "Post-depth coverage", status = "tested", cases = ["msaa.coverage-behind-the-tests"] },
