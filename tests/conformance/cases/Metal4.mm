@@ -1425,3 +1425,32 @@ fragment float4 f(Corner in [[stage_in]], const device float4 *added [[buffer(2)
         return color;
     });
 }
+
+CASE("metal4.machine-learning-encoder") {
+    // Creating a machine learning command encoder between compute passes preserves command ordering.
+    id<MTLComputePipelineState> bump = made(named(library(@"kernel void run(device uint *word [[buffer(0)]]) { *word = *word * 10u + 1u; }"), @"run"));
+    id<MTLBuffer> word = used(buffer(4));
+    id<MTL4ArgumentTable> arguments = table(1);
+    [arguments setAddress:word.gpuAddress atIndex:0];
+    run(^(id<MTL4CommandBuffer> commands) {
+        id<MTL4ComputeCommandEncoder> before = [commands computeCommandEncoder];
+        [before setComputePipelineState:bump];
+        [before setArgumentTable:arguments];
+        [before dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [before endEncoding];
+
+        id<MTL4MachineLearningCommandEncoder> ml = [commands machineLearningCommandEncoder];
+        require(ml, @"no machine learning command encoder");
+        ml.label = @"ml-pass";
+        [ml barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageMachineLearning visibilityOptions:MTL4VisibilityOptionDevice];
+        [ml endEncoding];
+
+        id<MTL4ComputeCommandEncoder> after = [commands computeCommandEncoder];
+        [after barrierAfterQueueStages:MTLStageMachineLearning beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [after setComputePipelineState:bump];
+        [after setArgumentTable:arguments];
+        [after dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [after endEncoding];
+    });
+    expect(*contents<uint32_t>(word) == 11u, @"word is %u, expected 11", *contents<uint32_t>(word));
+}

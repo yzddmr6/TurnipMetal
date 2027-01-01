@@ -38,12 +38,12 @@ apple2 = [
   { name = "Texture swizzle", status = "tested", cases = ["texture.swizzles"] },
   { name = "Placement heap", status = "tested", cases = ["heap.placement", "heap.aliases-share-memory"] },
   { name = "Fast resource loading", status = "untested", en = "No case loads a file.", zh = "没有用例加载文件。" },
-  { name = "Depth sample compare bias and gradient", status = "untested", en = "Comparisons are checked at a given level only, not with a bias or gradient.", zh = "比较采样只核对过指定层级，没有核对偏移和梯度。" },
+  { name = "Depth sample compare bias and gradient", status = "tested", cases = ["sampler.compare-bias-and-gradient"] },
   { name = "Nonprivate depth stencil textures", status = "tested", cases = ["depth-stencil.nonprivate"] },
 ]
 
 apple3 = [
-  { name = "Compressed volume texture formats", status = "untested", en = "No case makes a compressed 3D texture.", zh = "没有用例创建压缩的三维贴图。" },
+  { name = "Compressed volume texture formats", status = "tested", cases = ["compressed.volume"] },
   { name = "Extended range pixel formats", status = "partial", cases = ["surface.extended-range", "surface.drawing-an-extended-range", "texture.cpu-extended-range", "texture.formats-render", "texture.formats-attachment"], en = "XR textures cannot be gathered, compared, written by shaders, used as cubes or in vertex functions, nor set by an argument encoder; some blend factors are refused for BGR10_XR.", zh = "XR 贴图不能 gather、比较采样、由着色器写入、用作立方体贴图或在顶点函数里使用，也不能经参数编码器设置；BGR10_XR 有几种混合因子不支持。" },
   { name = "MSAA depth resolve", status = "tested", cases = ["msaa.depth-and-stencil-resolve", "depth-stencil.resolves-apart"] },
   { name = "Array of textures (read)", status = "tested", cases = ["arguments.every-slot", "arguments.pointers-to-an-array-of-textures", "arguments.textures-and-samplers"] },
@@ -108,7 +108,7 @@ apple6 = [
   { name = "Function pointers in render pipelines", status = "tested", cases = ["function.tables-in-draws"] },
   { name = "MTLDataType.bfloat (brain float) scalar and vector cases", status = "tested", cases = ["compute.bfloat-values"] },
   { name = "Global built-ins and bindings", status = "partial", en = "Built-ins of kernels only. Those of vertex and fragment functions, and buffers and textures at program scope, are missing.", zh = "只支持计算函数的全局内建变量；缺顶点和片元函数的，以及程序作用域的缓冲和贴图。" },
-  { name = "Memory coherence for textures and buffers in shaders", status = "untested", en = "No test of any kind.", zh = "没有任何测试。" },
+  { name = "Memory coherence for textures and buffers in shaders", status = "tested", cases = ["compute.coherent-memory"] },
   { name = "Per-pipeline shader validation", status = "missing", en = "The driver does nothing for it.", zh = "驱动没有相应的处理。" },
   { name = "Shader logging", status = "missing", en = "A shader that logs does not compile.", zh = "输出日志的着色器不能编译。" },
   { name = "Residency sets", status = "tested", cases = ["heap.residency-sets"] },
@@ -135,13 +135,13 @@ apple7 = [
   { name = "Pipeline dataset serialization", status = "tested", cases = ["archives.metal4", "archives.script"] },
   { name = "Flexible render pipeline state", status = "tested", cases = ["metal4.pipelines-finished-later"] },
   { name = "Color attachment mapping", status = "tested", cases = ["metal4.color-attachment-map", "tile.color-attachment-map"] },
-  { name = "Machine learning encoding", status = "untested", en = "No case makes a machine learning encoder.", zh = "没有用例创建机器学习编码器。" },
+  { name = "Machine learning encoding", status = "tested", cases = ["metal4.machine-learning-encoder"] },
   { name = "Tensors", status = "partial", cases = ["tensors.bytes", "tensors.types", "tensors.shader", "tensors.sliced", "tensors.of-a-pointer", "tensors.copied", "tensors.refused"], en = "Tensors of more than one plane are refused.", zh = "不支持多平面的张量。" },
   { name = "Performance counter heaps", status = "tested", cases = ["metal4.timestamps"] },
-  { name = "Acquire and release memory ordering atomics", status = "untested", en = "Checked by the compiler's tests, not on the device.", zh = "只有编译器测试，没有真机用例。" },
+  { name = "Acquire and release memory ordering atomics", status = "tested", cases = ["compute.acquire-release-atomics"] },
   { name = "2 x 1 and 1 x 2 block texture reads", status = "missing", en = "A shader that uses them does not compile.", zh = "用到它的着色器不能编译。" },
   { name = "Clamp to edge behavior for texture reads", status = "tested", cases = ["texture.read-to-the-edge"] },
-  { name = "Integer coordinate offsets for texture reads and atomics", status = "untested", en = "Reads are checked with offsets, atomic operations are not.", zh = "核对过带偏移的读取，没有核对原子操作。" },
+  { name = "Integer coordinate offsets for texture reads and atomics", status = "tested", cases = ["texture.read-to-the-edge", "compute.texture-atomic-offsets"] },
   { name = "Generic address space", status = "missing", en = "Not written yet.", zh = "还没有写。" },
 ]
 
@@ -165,7 +165,7 @@ apple9 = [
   { name = "Ray tracing with per-component motion interpolation", status = "missing", en = "The intersection unit has no moving primitives.", zh = "光线求交单元没有运动图元。" },
   { name = "Direct access to on-chip ray-intersection result storage", status = "tested", cases = ["ray-tracing.callbacks", "ray-tracing.levels-in-a-function"] },
   { name = "Address-driven acceleration structure builds", status = "tested", cases = ["metal4.acceleration-structures", "metal4.refit-and-compaction"] },
-  { name = "Acceleration structure build options", status = "untested", en = "Only refitting is checked.", zh = "只核对过更新。" },
+  { name = "Acceleration structure build options", status = "tested", cases = ["ray-tracing.refit", "ray-tracing.build-options"] },
   { name = "Intersection function buffers", status = "tested", cases = ["ray-tracing.function-buffers", "metal4.intersection-functions"] },
 ]
 
@@ -173,7 +173,7 @@ apple10 = [
   { name = "Sampler minimum and maximum reduction", status = "tested", cases = ["sampler.reduction-and-lod-bias"] },
   { name = "Sampler LOD bias", status = "tested", cases = ["sampler.reduction-and-lod-bias"] },
   { name = "Access to pre-raster per-vertex values", status = "missing", en = "Not written yet. The GPU can: barycentric coordinates read the same inputs.", zh = "还没有写。硬件可以：重心坐标读的就是这些输入。" },
-  { name = "Depth bounds testing", status = "untested", en = "No case sets the bounds.", zh = "没有用例设置深度范围。" },
+  { name = "Depth bounds testing", status = "tested", cases = ["depth-stencil.depth-bounds"] },
   { name = "Indirect command buffer support for raster and depth/stencil state", status = "missing", en = "Refused, unless the commands take all such state from the encoder.", zh = "除非命令全部沿用编码器的状态，否则报错。" },
   { name = "Atomics on cube map and cube map array textures", status = "tested", cases = ["compute.texture-and-cube-atomics"] },
   { name = "Universal texture compression", status = "partial", en = "Textures that the CPU reads, sparse ones, volumes with mipmaps, RGB9E5 and Stencil8 stay uncompressed.", zh = "CPU 可读的贴图、稀疏贴图、带多级渐远的三维贴图、RGB9E5 和 Stencil8 不压缩。" },

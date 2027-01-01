@@ -1470,3 +1470,37 @@ fragment float4 f(float4 at [[position]], constant Scene &scene [[buffer(0)]]) {
         expect(seen > 200, @"only %zu pixels show anything", seen);
     }
 }
+
+CASE("ray-tracing.build-options") {
+    // Acceleration structure build usage options: PreferFastBuild, PreferFastIntersection, and MinimizeMemory.
+    needsRayTracing();
+    std::mt19937 rng(42);
+    const Cloud mesh = cloud(rng, 256, 2);
+    const Model reference = modelOf({mesh});
+    const std::vector<Ray> rays = aim(rng, 1024, mesh);
+    const struct {
+        NSString *name;
+        MTLAccelerationStructureUsage usage;
+    } modes[] = {
+        {@"fast build", MTLAccelerationStructureUsagePreferFastBuild},
+        {@"fast intersection", MTLAccelerationStructureUsagePreferFastIntersection},
+        {@"minimize memory", MTLAccelerationStructureUsageMinimizeMemory},
+        {@"fast build + minimize memory", MTLAccelerationStructureUsagePreferFastBuild | MTLAccelerationStructureUsageMinimizeMemory},
+    };
+    id<MTLComputePipelineState> inst = onInstances();
+    for (const auto &mode : modes) {
+        MTLPrimitiveAccelerationStructureDescriptor *primDesc = of(@[triangles(mesh)]);
+        primDesc.usage = mode.usage;
+        Model model = reference;
+        model.structure = built(primDesc);
+        expectModel(mode.name, model, rays);
+        const Scene scene = {{.model = &model, .user = 1}};
+        MTLInstanceAccelerationStructureDescriptor *instDesc = of(scene);
+        instDesc.usage = mode.usage;
+        id<MTLAccelerationStructure> top = built(instDesc);
+        id<MTLBuffer> hits = trace(inst, top, rays, {}, ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder useResource:model.structure usage:MTLResourceUsageRead];
+        });
+        expectHits([mode.name stringByAppendingString:@" (instances)"], scene, rays, contents<Hit>(hits));
+    }
+}

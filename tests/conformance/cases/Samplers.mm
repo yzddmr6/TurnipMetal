@@ -279,6 +279,41 @@ CASE("sampler.compare") {
         }
 }
 
+CASE("sampler.compare-bias-and-gradient") {
+    // Comparison sampling of a mipmapped depth texture with explicit bias (in a fragment shader) and gradient2d.
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatDepth32Float, 4, 4, MTLTextureUsageShaderRead);
+    descriptor.mipmapLevelCount = 2;
+    descriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> depth = texture(descriptor);
+    const std::vector<float> level0(16, 0.2f), level1(4, 0.8f);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:level0.data() bytesPerRow:16];
+    [depth replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:1 withBytes:level1.data() bytesPerRow:8];
+    id<MTLSamplerState> how = sampler(^(MTLSamplerDescriptor *d) {
+        d.compareFunction = MTLCompareFunctionLess;
+        d.minFilter = d.magFilter = MTLSamplerMinMagFilterNearest;
+        d.mipFilter = MTLSamplerMipFilterNearest;
+    });
+    id<MTLRenderPipelineState> state = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 f(float4 position [[position]], depth2d<float> depth [[texture(0)]], sampler how [[sampler(0)]]) {
+    float2 uv = position.xy / float2(4.0, 4.0);
+    float b0 = depth.sample_compare(how, uv, 0.5, bias(0.0));
+    float b1 = depth.sample_compare(how, uv, 0.5, bias(2.0));
+    float g0 = depth.sample_compare(how, uv, 0.5, gradient2d(float2(0.05, 0), float2(0, 0.05)));
+    float g1 = depth.sample_compare(how, uv, 0.5, gradient2d(float2(0.6, 0), float2(0, 0.6)));
+    return float4(b0, b1, g0, g1);
+}
+)metal");
+    id<MTLTexture> image = target(4, 4);
+    render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:state];
+        [encoder setFragmentTexture:depth atIndex:0];
+        [encoder setFragmentSamplerState:how atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(image, @"depth compare bias and gradient", ^Color(int, int) { return {0, 1, 0, 1}; }, 0.005f);
+}
+
 CASE("sampler.gather") {
     id<MTLTexture> image = grid();
     id<MTLSamplerState> how = sampler(^(MTLSamplerDescriptor *descriptor) {

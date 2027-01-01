@@ -201,3 +201,42 @@ CASE("compressed.levels-below-a-block") {
         expect(!memcmp(contents<char>(out) + level * 128, &blocks[level * 8], rows * rows * 8), @"level %lu came back changed", level);
     }
 }
+
+CASE("compressed.volume") {
+    // Compressed 3D volume texture (ASTC 4x4 LDR), three slices of distinct solid blocks read in a compute shader.
+    if (![device supportsFamily:MTLGPUFamilyApple3]) refused(@"not of the family Apple3");
+    constexpr NSUInteger side = 8, depth = 3;
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatASTC_4x4_LDR, side, side, MTLTextureUsageShaderRead);
+    descriptor.textureType = MTLTextureType3D;
+    descriptor.depth = depth;
+    id<MTLTexture> volume = texture(descriptor);
+    const std::array<uint8_t, 4> sliceBytes[depth] = {{240, 40, 20, 255}, {30, 220, 60, 255}, {50, 80, 250, 255}};
+    std::vector<std::array<uint8_t, 16>> blocks;
+    for (NSUInteger z = 0; z < depth; z++)
+        for (NSUInteger b = 0; b < 4; b++) blocks.push_back(expect::astcVoidExtent(sliceBytes[z]));
+    id<MTLBuffer> source = buffer(blocks);
+    blit(^(id<MTLBlitCommandEncoder> encoder) {
+        [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:32 sourceBytesPerImage:64
+                     sourceSize:MTLSizeMake(side, side, depth) toTexture:volume destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+    });
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(texture3d<float> volume [[texture(0)]], device float4 *out [[buffer(0)]], uint3 at [[thread_position_in_grid]]) {
+    constexpr sampler s(filter::nearest);
+    float3 uv = (float3(at) + 0.5) / float3(8, 8, 3);
+    out[(at.z * 8 + at.y) * 8 + at.x] = volume.sample(s, uv, level(0));
+}
+)metal");
+    id<MTLBuffer> out = buffer(side * side * depth * sizeof(Color));
+    dispatch(state, MTLSizeMake(side, side, depth), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setTexture:volume atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:0];
+    });
+    const Color *seen = contents<Color>(out);
+    for (NSUInteger z = 0; z < depth; z++) {
+        const Color want = {sliceBytes[z][0] / 255.f, sliceBytes[z][1] / 255.f, sliceBytes[z][2] / 255.f, 1};
+        for (NSUInteger i = 0; i < side * side; i++)
+            require(near(seen[z * side * side + i], want, 0.005f), @"slice %lu texel %lu: %@, not %@", z, i, text(seen[z * side * side + i]),
+                    text(want));
+    }
+}

@@ -575,3 +575,65 @@ CASE("depth-stencil.nonprivate") {
         require(gpuStencils[i] == stencils[i], @"stencil %zu of the CPU is %g to the GPU, not %u", i, gpuStencils[i], stencils[i]);
     }
 }
+
+CASE("depth-stencil.depth-bounds") {
+    // Depth bounds testing discards fragments whose stored depth lies outside [minBound, maxBound].
+    constexpr NSUInteger width = 64, height = 4;
+    id<MTLTexture> color = target(width, height);
+    id<MTLTexture> depth = target(width, height, MTLPixelFormatDepth32Float);
+    id<MTLRenderPipelineState> ramp = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+struct Out { float4 color [[color(0)]]; float depth [[depth(any)]]; };
+fragment Out f(float4 position [[position]]) {
+    return {float4(0, 0, 0, 1), position.x / 64.0f};
+}
+)metal", ^(MTLRenderPipelineDescriptor *d) { d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; });
+    id<MTLRenderPipelineState> fillGreen = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 f() { return float4(0, 1, 0, 1); }
+)metal", ^(MTLRenderPipelineDescriptor *d) { d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; });
+    id<MTLRenderPipelineState> fillBlue = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 f() { return float4(0, 0, 1, 1); }
+)metal", ^(MTLRenderPipelineDescriptor *d) { d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; });
+
+    MTLDepthStencilDescriptor *writeDepth = [MTLDepthStencilDescriptor new];
+    writeDepth.depthCompareFunction = MTLCompareFunctionAlways;
+    writeDepth.depthWriteEnabled = YES;
+    MTLDepthStencilDescriptor *keepDepth = [MTLDepthStencilDescriptor new];
+    keepDepth.depthCompareFunction = MTLCompareFunctionAlways;
+    keepDepth.depthWriteEnabled = NO;
+    id<MTLDepthStencilState> dsWrite = [device newDepthStencilStateWithDescriptor:writeDepth];
+    id<MTLDepthStencilState> dsKeep = [device newDepthStencilStateWithDescriptor:keepDepth];
+
+    MTLRenderPassDescriptor *pass = passTo(color);
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = 1.0;
+
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:ramp];
+        [encoder setDepthStencilState:dsWrite];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        [encoder setRenderPipelineState:fillGreen];
+        [encoder setDepthStencilState:dsKeep];
+        [encoder setDepthTestMinBound:0.25f maxBound:0.75f];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(color, @"depth bounds [0.25, 0.75]", ^Color(int x, int) {
+        float d = (x + 0.5f) / width;
+        return d >= 0.25f && d <= 0.75f ? Color{0, 1, 0, 1} : Color{0, 0, 0, 1};
+    });
+
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.depthAttachment.loadAction = MTLLoadActionLoad;
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:fillBlue];
+        [encoder setDepthStencilState:dsKeep];
+        [encoder setDepthTestMinBound:0.0f maxBound:1.0f];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(color, @"depth bounds reset [0, 1]", ^Color(int, int) { return {0, 0, 1, 1}; });
+}

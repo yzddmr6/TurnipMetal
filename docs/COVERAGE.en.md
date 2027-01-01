@@ -26,17 +26,17 @@ The family is the first Apple GPU that has the feature. These are the features o
 
 | Family | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Apple 2 | 24 | 2 | 1 | 1 | 0 | 2 |
-| Apple 3 | 15 | 1 | 3 | 0 | 0 | 0 |
+| Apple 2 | 25 | 1 | 1 | 1 | 0 | 2 |
+| Apple 3 | 16 | 0 | 3 | 0 | 0 | 0 |
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
-| Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 6 | 12 | 0 | 6 | 2 | 0 | 0 |
+| Apple 7 | 24 | 0 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
-| Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
-| Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
+| Apple 9 | 7 | 0 | 1 | 3 | 0 | 1 |
+| Apple 10 | 4 | 0 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **All** | **109** | **1** | **19** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -45,7 +45,6 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Separate depth and stencil attachments | 🟡 | Depth16Unorm beside a stencil attachment is refused; other pairs work. | | `depth-stencil.two-textures`, `depth-stencil.one-loaded-one-cleared`, `depth-stencil.halves-of-two-textures`, `depth-stencil.resolves-apart`, `depth-stencil.two-memoryless`, `depth-stencil.two-sizes` |
 | PVRTC pixel formats | ⬜ | Refused. The textures would have to be decoded when they are filled. | | |
 | Fast resource loading | 🔵 | No case loads a file. | | |
-| Depth sample compare bias and gradient | 🔵 | Comparisons are checked at a given level only, not with a bias or gradient. | | |
 | MetalKit | ⚙️ | Metal's own code over the driver's ordinary calls. | | |
 | Metal performance shaders | ⚙️ | Metal's own kernels; the driver compiles and runs them. | | |
 | Programmable blending | ✅ | | | `blend.read-the-attachment`, `blend.read-what-another-pipeline-drew`, `texture.formats-attachment` |
@@ -71,16 +70,17 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Uniform type | ✅ | | | `compute.uniform-and-relaxed-math` |
 | Texture swizzle | ✅ | | | `texture.swizzles` |
 | Placement heap | ✅ | | | `heap.placement`, `heap.aliases-share-memory` |
+| Depth sample compare bias and gradient | ✅ | | | `sampler.compare-bias-and-gradient` |
 | Nonprivate depth stencil textures | ✅ | | | `depth-stencil.nonprivate` |
 
 ### Apple 3
 
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
-| Compressed volume texture formats | 🔵 | No case makes a compressed 3D texture. | | |
 | Extended range pixel formats | 🟡 | XR textures cannot be gathered, compared, written by shaders, used as cubes or in vertex functions, nor set by an argument encoder; some blend factors are refused for BGR10_XR. | | `surface.extended-range`, `surface.drawing-an-extended-range`, `texture.cpu-extended-range`, `texture.formats-render`, `texture.formats-attachment` |
 | Indirect command buffers (rendering) | 🟡 | A shader cannot choose the pipeline together with bound textures, ordered fragments, amplification or patches. | | `indirect-commands.draws-from-the-cpu`, `indirect-commands.draws-from-the-gpu`, `indirect-commands.draws-from-the-pass`, `indirect-commands.pipelines-from-the-gpu`, `indirect-commands.copies-by-a-kernel`, `indirect-commands.pipelines-in-a-range-from-the-gpu`, `indirect-commands.pipelines-chosen-again` |
 | Indirect command buffers (compute) | 🟡 | Kernels of commands cannot use an imageblock with an explicit layout or an array of buffers bound directly. | | `indirect-commands.dispatches`, `indirect-commands.dispatches-from-the-gpu`, `indirect-commands.dispatch-copies-by-a-kernel`, `indirect-commands.dispatches-over-regions` |
+| Compressed volume texture formats | ✅ | | | `compressed.volume` |
 | MSAA depth resolve | ✅ | | | `msaa.depth-and-stencil-resolve`, `depth-stencil.resolves-apart` |
 | Array of textures (read) | ✅ | | | `arguments.every-slot`, `arguments.pointers-to-an-array-of-textures`, `arguments.textures-and-samplers` |
 | Array of samplers | ✅ | | | `arguments.pointers-to-an-array-of-textures`, `arguments.textures-and-samplers` |
@@ -138,7 +138,6 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Ray tracing in compute pipelines | 🟡 | Motion, curves, and structures written to files. | | `ray-tracing.triangles`, `ray-tracing.instances`, `ray-tracing.levels`, `ray-tracing.queries`, `ray-tracing.intersection-functions`, `ray-tracing.refit`, `ray-tracing.compaction` |
 | Ray tracing in render pipelines | 🟡 | The gaps are those of kernels. Only a fragment function is checked, not a vertex or tile function. | | `ray-tracing.in-a-fragment-function` |
 | Global built-ins and bindings | 🟡 | Built-ins of kernels only. Those of vertex and fragment functions, and buffers and textures at program scope, are missing. | | |
-| Memory coherence for textures and buffers in shaders | 🔵 | No test of any kind. | | |
 | Per-pipeline shader validation | ⬜ | The driver does nothing for it. | | |
 | Shader logging | ⬜ | A shader that logs does not compile. | | |
 | Array of textures (write) | ✅ | | | `compute.cube-readwrite-and-texture-array` |
@@ -151,6 +150,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Function pointers in compute pipelines | ✅ | | | `function.visible-tables`, `function.tables-of-names`, `function.recursion-through-a-table`, `function.groups`, `function.binary-functions` |
 | Function pointers in render pipelines | ✅ | | | `function.tables-in-draws` |
 | MTLDataType.bfloat (brain float) scalar and vector cases | ✅ | | | `compute.bfloat-values` |
+| Memory coherence for textures and buffers in shaders | ✅ | | | `compute.coherent-memory` |
 | Residency sets | ✅ | | | `heap.residency-sets` |
 
 ### Apple 7
@@ -158,11 +158,8 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
 | Command allocators | 🟡 | allocatedSize always answers 0. | | `metal4.frames-in-flight` |
-| Machine learning encoding | 🔵 | No case makes a machine learning encoder. | | |
 | Tensors | 🟡 | Tensors of more than one plane are refused. | | `tensors.bytes`, `tensors.types`, `tensors.shader`, `tensors.sliced`, `tensors.of-a-pointer`, `tensors.copied`, `tensors.refused` |
-| Acquire and release memory ordering atomics | 🔵 | Checked by the compiler's tests, not on the device. | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | A shader that uses them does not compile. | | |
-| Integer coordinate offsets for texture reads and atomics | 🔵 | Reads are checked with offsets, atomic operations are not. | | |
 | Generic address space | ⬜ | Not written yet. | | |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`, `msaa.depth-and-stencil-resolve` |
@@ -183,8 +180,11 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Pipeline dataset serialization | ✅ | | | `archives.metal4`, `archives.script` |
 | Flexible render pipeline state | ✅ | | | `metal4.pipelines-finished-later` |
 | Color attachment mapping | ✅ | | | `metal4.color-attachment-map`, `tile.color-attachment-map` |
+| Machine learning encoding | ✅ | | | `metal4.machine-learning-encoder` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
+| Acquire and release memory ordering atomics | ✅ | | | `compute.acquire-release-atomics` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
+| Integer coordinate offsets for texture reads and atomics | ✅ | | | `texture.read-to-the-edge`, `compute.texture-atomic-offsets` |
 
 ### Apple 8
 
@@ -205,13 +205,13 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Indirect command buffers containing mesh draws | ⬜ | Refused when the buffer is made. | | |
 | 64-bit atomics | 🟡 | Minimum and maximum are checked. Compare-and-exchange on 64-bit textures and threadgroup memory are refused. | | `compute.atomics-of-64-bits`, `texture.atomics-of-64-bits` |
 | Ray tracing with per-component motion interpolation | ⬜ | The intersection unit has no moving primitives. | | |
-| Acceleration structure build options | 🔵 | Only refitting is checked. | | |
 | BC pixel formats | ✅ | | | `compressed.bc` |
 | Indirect mesh draw arguments | ✅ | | | `meshes.between-other-passes`, `metal4.meshes` |
 | MetalFX denoised upscaling | ⚙️ | The framework's own shaders and neural networks. | | `metalfx.denoised-scaler` |
 | Acceleration structures containing row-major matrices | ✅ | | | `ray-tracing.vertices` |
 | Direct access to on-chip ray-intersection result storage | ✅ | | | `ray-tracing.callbacks`, `ray-tracing.levels-in-a-function` |
 | Address-driven acceleration structure builds | ✅ | | | `metal4.acceleration-structures`, `metal4.refit-and-compaction` |
+| Acceleration structure build options | ✅ | | | `ray-tracing.refit`, `ray-tracing.build-options` |
 | Intersection function buffers | ✅ | | | `ray-tracing.function-buffers`, `metal4.intersection-functions` |
 
 ### Apple 10
@@ -219,11 +219,11 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
 | Access to pre-raster per-vertex values | ⬜ | Not written yet. The GPU can: barycentric coordinates read the same inputs. | | |
-| Depth bounds testing | 🔵 | No case sets the bounds. | | |
 | Indirect command buffer support for raster and depth/stencil state | ⬜ | Refused, unless the commands take all such state from the encoder. | | |
 | Universal texture compression | 🟡 | Textures that the CPU reads, sparse ones, volumes with mipmaps, RGB9E5 and Stencil8 stay uncompressed. | | |
 | Sampler minimum and maximum reduction | ✅ | | | `sampler.reduction-and-lod-bias` |
 | Sampler LOD bias | ✅ | | | `sampler.reduction-and-lod-bias` |
+| Depth bounds testing | ✅ | | | `depth-stencil.depth-bounds` |
 | Atomics on cube map and cube map array textures | ✅ | | | `compute.texture-and-cube-atomics` |
 
 ### Apple 11

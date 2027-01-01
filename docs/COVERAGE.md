@@ -26,17 +26,17 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 家族 | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Apple 2 | 24 | 2 | 1 | 1 | 0 | 2 |
-| Apple 3 | 15 | 1 | 3 | 0 | 0 | 0 |
+| Apple 2 | 25 | 1 | 1 | 1 | 0 | 2 |
+| Apple 3 | 16 | 0 | 3 | 0 | 0 | 0 |
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
-| Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 6 | 12 | 0 | 6 | 2 | 0 | 0 |
+| Apple 7 | 24 | 0 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
-| Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
-| Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
+| Apple 9 | 7 | 0 | 1 | 3 | 0 | 1 |
+| Apple 10 | 4 | 0 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **109** | **1** | **19** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -45,7 +45,6 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Separate depth and stencil attachments | 🟡 | Depth16Unorm 不能和模板附件同时使用，其他组合可以。 | | `depth-stencil.two-textures`、`depth-stencil.one-loaded-one-cleared`、`depth-stencil.halves-of-two-textures`、`depth-stencil.resolves-apart`、`depth-stencil.two-memoryless`、`depth-stencil.two-sizes` |
 | PVRTC pixel formats | ⬜ | 创建时报错。需要在写入贴图时解码。 | | |
 | Fast resource loading | 🔵 | 没有用例加载文件。 | | |
-| Depth sample compare bias and gradient | 🔵 | 比较采样只核对过指定层级，没有核对偏移和梯度。 | | |
 | MetalKit | ⚙️ | 系统框架自己的代码，只用到驱动的普通接口。 | | |
 | Metal performance shaders | ⚙️ | 系统框架自带计算函数，驱动只负责编译和运行。 | | |
 | Programmable blending | ✅ | | | `blend.read-the-attachment`、`blend.read-what-another-pipeline-drew`、`texture.formats-attachment` |
@@ -71,16 +70,17 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Uniform type | ✅ | | | `compute.uniform-and-relaxed-math` |
 | Texture swizzle | ✅ | | | `texture.swizzles` |
 | Placement heap | ✅ | | | `heap.placement`、`heap.aliases-share-memory` |
+| Depth sample compare bias and gradient | ✅ | | | `sampler.compare-bias-and-gradient` |
 | Nonprivate depth stencil textures | ✅ | | | `depth-stencil.nonprivate` |
 
 ### Apple 3
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
-| Compressed volume texture formats | 🔵 | 没有用例创建压缩的三维贴图。 | | |
 | Extended range pixel formats | 🟡 | XR 贴图不能 gather、比较采样、由着色器写入、用作立方体贴图或在顶点函数里使用，也不能经参数编码器设置；BGR10_XR 有几种混合因子不支持。 | | `surface.extended-range`、`surface.drawing-an-extended-range`、`texture.cpu-extended-range`、`texture.formats-render`、`texture.formats-attachment` |
 | Indirect command buffers (rendering) | 🟡 | 着色器选定管线时，不能同时使用直接绑定的贴图、光栅顺序、顶点放大或曲面细分。 | | `indirect-commands.draws-from-the-cpu`、`indirect-commands.draws-from-the-gpu`、`indirect-commands.draws-from-the-pass`、`indirect-commands.pipelines-from-the-gpu`、`indirect-commands.copies-by-a-kernel`、`indirect-commands.pipelines-in-a-range-from-the-gpu`、`indirect-commands.pipelines-chosen-again` |
 | Indirect command buffers (compute) | 🟡 | 命令里的计算函数不能用显式布局的 imageblock，也不能用直接绑定的缓冲数组。 | | `indirect-commands.dispatches`、`indirect-commands.dispatches-from-the-gpu`、`indirect-commands.dispatch-copies-by-a-kernel`、`indirect-commands.dispatches-over-regions` |
+| Compressed volume texture formats | ✅ | | | `compressed.volume` |
 | MSAA depth resolve | ✅ | | | `msaa.depth-and-stencil-resolve`、`depth-stencil.resolves-apart` |
 | Array of textures (read) | ✅ | | | `arguments.every-slot`、`arguments.pointers-to-an-array-of-textures`、`arguments.textures-and-samplers` |
 | Array of samplers | ✅ | | | `arguments.pointers-to-an-array-of-textures`、`arguments.textures-and-samplers` |
@@ -138,7 +138,6 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Ray tracing in compute pipelines | 🟡 | 运动模糊、曲线，以及把加速结构写进文件。 | | `ray-tracing.triangles`、`ray-tracing.instances`、`ray-tracing.levels`、`ray-tracing.queries`、`ray-tracing.intersection-functions`、`ray-tracing.refit`、`ray-tracing.compaction` |
 | Ray tracing in render pipelines | 🟡 | 缺口与计算函数相同。只核对过片元函数，没有核对顶点和瓦片函数。 | | `ray-tracing.in-a-fragment-function` |
 | Global built-ins and bindings | 🟡 | 只支持计算函数的全局内建变量；缺顶点和片元函数的，以及程序作用域的缓冲和贴图。 | | |
-| Memory coherence for textures and buffers in shaders | 🔵 | 没有任何测试。 | | |
 | Per-pipeline shader validation | ⬜ | 驱动没有相应的处理。 | | |
 | Shader logging | ⬜ | 输出日志的着色器不能编译。 | | |
 | Array of textures (write) | ✅ | | | `compute.cube-readwrite-and-texture-array` |
@@ -151,6 +150,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Function pointers in compute pipelines | ✅ | | | `function.visible-tables`、`function.tables-of-names`、`function.recursion-through-a-table`、`function.groups`、`function.binary-functions` |
 | Function pointers in render pipelines | ✅ | | | `function.tables-in-draws` |
 | MTLDataType.bfloat (brain float) scalar and vector cases | ✅ | | | `compute.bfloat-values` |
+| Memory coherence for textures and buffers in shaders | ✅ | | | `compute.coherent-memory` |
 | Residency sets | ✅ | | | `heap.residency-sets` |
 
 ### Apple 7
@@ -158,11 +158,8 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
 | Command allocators | 🟡 | allocatedSize 总是返回 0。 | | `metal4.frames-in-flight` |
-| Machine learning encoding | 🔵 | 没有用例创建机器学习编码器。 | | |
 | Tensors | 🟡 | 不支持多平面的张量。 | | `tensors.bytes`、`tensors.types`、`tensors.shader`、`tensors.sliced`、`tensors.of-a-pointer`、`tensors.copied`、`tensors.refused` |
-| Acquire and release memory ordering atomics | 🔵 | 只有编译器测试，没有真机用例。 | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | 用到它的着色器不能编译。 | | |
-| Integer coordinate offsets for texture reads and atomics | 🔵 | 核对过带偏移的读取，没有核对原子操作。 | | |
 | Generic address space | ⬜ | 还没有写。 | | |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`、`msaa.depth-and-stencil-resolve` |
@@ -183,8 +180,11 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Pipeline dataset serialization | ✅ | | | `archives.metal4`、`archives.script` |
 | Flexible render pipeline state | ✅ | | | `metal4.pipelines-finished-later` |
 | Color attachment mapping | ✅ | | | `metal4.color-attachment-map`、`tile.color-attachment-map` |
+| Machine learning encoding | ✅ | | | `metal4.machine-learning-encoder` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
+| Acquire and release memory ordering atomics | ✅ | | | `compute.acquire-release-atomics` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
+| Integer coordinate offsets for texture reads and atomics | ✅ | | | `texture.read-to-the-edge`、`compute.texture-atomic-offsets` |
 
 ### Apple 8
 
@@ -205,13 +205,13 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Indirect command buffers containing mesh draws | ⬜ | 创建缓冲时报错。 | | |
 | 64-bit atomics | 🟡 | 核对过取最小和取最大。64 位贴图的比较并交换、线程组内存里的 64 位原子操作不支持。 | | `compute.atomics-of-64-bits`、`texture.atomics-of-64-bits` |
 | Ray tracing with per-component motion interpolation | ⬜ | 光线求交单元没有运动图元。 | | |
-| Acceleration structure build options | 🔵 | 只核对过更新。 | | |
 | BC pixel formats | ✅ | | | `compressed.bc` |
 | Indirect mesh draw arguments | ✅ | | | `meshes.between-other-passes`、`metal4.meshes` |
 | MetalFX denoised upscaling | ⚙️ | 系统框架自带着色器和神经网络。 | | `metalfx.denoised-scaler` |
 | Acceleration structures containing row-major matrices | ✅ | | | `ray-tracing.vertices` |
 | Direct access to on-chip ray-intersection result storage | ✅ | | | `ray-tracing.callbacks`、`ray-tracing.levels-in-a-function` |
 | Address-driven acceleration structure builds | ✅ | | | `metal4.acceleration-structures`、`metal4.refit-and-compaction` |
+| Acceleration structure build options | ✅ | | | `ray-tracing.refit`、`ray-tracing.build-options` |
 | Intersection function buffers | ✅ | | | `ray-tracing.function-buffers`、`metal4.intersection-functions` |
 
 ### Apple 10
@@ -219,11 +219,11 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
 | Access to pre-raster per-vertex values | ⬜ | 还没有写。硬件可以：重心坐标读的就是这些输入。 | | |
-| Depth bounds testing | 🔵 | 没有用例设置深度范围。 | | |
 | Indirect command buffer support for raster and depth/stencil state | ⬜ | 除非命令全部沿用编码器的状态，否则报错。 | | |
 | Universal texture compression | 🟡 | CPU 可读的贴图、稀疏贴图、带多级渐远的三维贴图、RGB9E5 和 Stencil8 不压缩。 | | |
 | Sampler minimum and maximum reduction | ✅ | | | `sampler.reduction-and-lod-bias` |
 | Sampler LOD bias | ✅ | | | `sampler.reduction-and-lod-bias` |
+| Depth bounds testing | ✅ | | | `depth-stencil.depth-bounds` |
 | Atomics on cube map and cube map array textures | ✅ | | | `compute.texture-and-cube-atomics` |
 
 ### Apple 11

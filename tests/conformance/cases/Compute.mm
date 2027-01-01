@@ -1092,3 +1092,125 @@ kernel void run(texture2d<uint, access::read_write> t2 [[texture(0)]],
         require(gca[0] == 2, @"tca slice %lu got %u want 2", s, gca[0]);
     }
 }
+
+CASE("compute.coherent-memory") {
+    // Coherent buffer and texture accesses synchronized within a threadgroup and observed by neighbor threads.
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);
+    NSError *error = nil;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void run(device uint *buf [[buffer(0), coherent(device)]],
+                texture2d<uint, access::read_write> tex [[texture(0), coherent(device)]],
+                device uint *out [[buffer(1)]],
+                uint tid [[thread_index_in_threadgroup]]) {
+    buf[tid] = tid * 17u + 3u;
+    tex.write(uint4(tid * 29u + 7u, 0, 0, 0), uint2(tid % 8u, tid / 8u));
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_texture);
+    uint peer = (tid + 13u) % 64u;
+    out[tid * 2u] = buf[peer];
+    out[tid * 2u + 1u] = tex.read(uint2(peer % 8u, peer / 8u)).x;
+}
+)metal" options:options error:&error];
+    require(made, @"no Metal 4.1 coherent: %@", error.localizedDescription);
+    id<MTLBuffer> buf = buffer(64 * 4), out = buffer(128 * 4);
+    id<MTLTexture> tex = texture(textureDescriptor(MTLPixelFormatR32Uint, 8, 8, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite));
+    dispatch(kernel(made), MTLSizeMake(64, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:buf offset:0 atIndex:0];
+        [enc setTexture:tex atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:1];
+    });
+    const uint32_t *got = contents<uint32_t>(out);
+    for (uint32_t tid = 0; tid < 64; tid++) {
+        uint32_t peer = (tid + 13u) % 64u;
+        require(got[tid * 2u] == peer * 17u + 3u, @"buf[%u] saw %u want %u", tid, got[tid * 2u], peer * 17u + 3u);
+        require(got[tid * 2u + 1u] == peer * 29u + 7u, @"tex[%u] saw %u want %u", tid, got[tid * 2u + 1u], peer * 29u + 7u);
+    }
+}
+
+CASE("compute.acquire-release-atomics") {
+    // Acquire, release, and acq_rel atomic operations plus device-scope fences on real hardware.
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);
+    NSError *error = nil;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void run(device uint *payload [[buffer(0)]],
+                device atomic_uint *flags [[buffer(1)]],
+                device atomic_uint *counters [[buffer(2)]],
+                device uint *out [[buffer(3)]],
+                uint tid [[thread_index_in_threadgroup]]) {
+    uint pair = tid / 2u;
+    if ((tid & 1u) == 0u) {
+        payload[pair] = pair * 101u + 42u;
+        atomic_thread_fence(mem_flags::mem_device, memory_order_release, thread_scope_device);
+        atomic_store_explicit(&flags[pair], 1u, memory_order_release, mem_flags::mem_device);
+    }
+    threadgroup_barrier(mem_flags::mem_none);
+    if ((tid & 1u) == 1u) {
+        uint seen = atomic_load_explicit(&flags[pair], memory_order_acquire, mem_flags::mem_device);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
+        out[pair] = seen ? payload[pair] : 0u;
+    }
+    atomic_fetch_add_explicit(&counters[0], 1u, memory_order_acq_rel, mem_flags::mem_device);
+    uint expected = 0u;
+    if (atomic_compare_exchange_weak_explicit(&counters[1], &expected, 1u, memory_order_acq_rel, memory_order_acquire, mem_flags::mem_device))
+        atomic_exchange_explicit(&counters[2], 99u, memory_order_release, mem_flags::mem_device);
+}
+)metal" options:options error:&error];
+    require(made, @"no Metal 4.1 acquire/release atomics: %@", error.localizedDescription);
+    id<MTLBuffer> payload = buffer(32 * 4), flags = buffer(32 * 4), counters = buffer(4 * 4), out = buffer(32 * 4);
+    dispatch(kernel(made), MTLSizeMake(64, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:payload offset:0 atIndex:0];
+        [enc setBuffer:flags offset:0 atIndex:1];
+        [enc setBuffer:counters offset:0 atIndex:2];
+        [enc setBuffer:out offset:0 atIndex:3];
+    });
+    const uint32_t *got = contents<uint32_t>(out), *c = contents<uint32_t>(counters);
+    for (uint32_t i = 0; i < 32; i++)
+        require(got[i] == i * 101u + 42u, @"pair %u saw %u want %u", i, got[i], i * 101u + 42u);
+    require(c[0] == 64u, @"acq_rel add got %u want 64", c[0]);
+    require(c[1] == 1u && c[2] == 99u, @"cas/exchange got (%u, %u) want (1, 99)", c[1], c[2]);
+}
+
+CASE("compute.texture-atomic-offsets") {
+    // 2D texture atomic operations with signed integer coordinate offsets.
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);
+    NSError *error = nil;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void run(texture2d<uint, access::read_write> t [[texture(0)]],
+                device uint *out [[buffer(0)]],
+                uint tid [[thread_position_in_grid]]) {
+    t.atomic_fetch_add(int2(2, 2), int2(-2, -2), uint4(1u));
+    t.atomic_fetch_max(int2(0, 1), int2(1, -1), uint4(tid + 10u));
+    t.atomic_fetch_min(int2(3, 3), int2(-1, -3), uint4(tid + 5u));
+    t.atomic_fetch_or(int2(2, 1), int2(1, -1), uint4(1u << (tid & 7u)));
+    uint4 expected = uint4(100u);
+    if (t.atomic_compare_exchange_weak(int2(1, 2), int2(-1, -1), &expected, uint4(777u)))
+        t.atomic_store(uint4(555u), int2(3, 2), int2(-2, -1));
+    if (tid == 0u) out[0] = t.atomic_load(int2(1, 2), int2(1, -1)).x;
+}
+)metal" options:options error:&error];
+    require(made, @"no Metal 4.1 texture atomic offsets: %@", error.localizedDescription);
+    id<MTLTexture> t = texture(textureDescriptor(MTLPixelFormatR32Uint, 4, 4, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite));
+    std::vector<uint32_t> init(16, 100u);
+    init[6] = 4321u;                                   // (2, 1): read via atomic_load((1,2) + (1,-1))
+    fill(t, init.data(), 4);
+    id<MTLBuffer> out = buffer(4);
+    dispatch(kernel(made), MTLSizeMake(16, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+        [enc setTexture:t atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:0];
+    });
+    const auto got = read<uint32_t>(t);
+    require(got[0] == 116u, @"add offset got %u want 116", got[0]);
+    require(got[1] == 100u, @"max offset got %u want 100", got[1]);
+    require(got[2] == 5u, @"min offset got %u want 5", got[2]);
+    require(got[3] == (100u | 0xffu), @"or offset got %#x want %#x", got[3], 100u | 0xffu);
+    require(got[4] == 777u && got[5] == 555u, @"cas/store offset got (%u, %u) want (777, 555)", got[4], got[5]);
+    require(*contents<uint32_t>(out) == 4321u, @"load offset got %u want 4321", *contents<uint32_t>(out));
+}
