@@ -530,6 +530,27 @@ declare void @air.write_texture_2d.u.v4i64(ptr addrspace(1), <2 x i32>, <4 x i64
         self.assertIn('@load_global_offset', preamble)
         self.assertNotIn('@load_global_offset', body)
 
+    def test_a_level_is_looked_up_only_where_it_is_used(self):
+        """Ahead of a condition nobody knows whether the texture has the level, and there may be no memory where its slot would be. The texture's own slot
+        is there in any case."""
+        write = 'call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 {}, i32 2)'
+        source = air.kernel(f"""%first = load <3 x i32>, ptr addrspace(2) %told
+%asked = extractelement <3 x i32> %first, i32 0
+%above = extractelement <3 x i32> %first, i32 1
+%below = extractelement <3 x i32> %first, i32 2
+%yes = icmp ne i32 %asked, 0
+br i1 %yes, label %write, label %done
+write:
+{write.format('%above')}
+{write.format('%below')}
+br label %done
+done:
+%r0 = add i32 0, 0""", [], ['i32'], 'declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)',
+                            extra=[('ptr addrspace(1) %t', '!"air.texture", !"air.location_index", i32 0, i32 1, !"air.write"'),
+                                   ('ptr addrspace(2) %told', '!"air.buffer", !"air.location_index", i32 1, i32 1, !"air.buffer_size", i32 16, !"air.read"')])
+        preamble, _ = machine_code(source).split('Native code')[0].split('@preamble_end_ir3')
+        self.assertLess(preamble.count('@prefetch_tex_ir3'), 2)
+
     def test_only_who_asks_whether_memory_is_there_pays_for_it(self):
         """The software driver cannot say it of its textures, so nothing runs here."""
         for (access, number), asks in itertools.product({'read': 1, 'read_write': 3}.items(), (False, True)):
@@ -607,12 +628,14 @@ call void @air.write_texture_cube.v4f32(ptr addrspace(1) %u, <2 x i32> zeroiniti
 declare void @air.write_texture_cube.v4f32(ptr addrspace(1), <2 x i32>, i32, <4 x float>, i32, i32)""",
                             extra=[(f'ptr addrspace(1) %{name}', f'!"air.texture", !"air.location_index", i32 {n}, i32 1, !"air.write"') for n, name in enumerate('tu')])
         nir, header = lab.compile(air.assemble(source), lab.COMPUTE)
-        out = lab.Buffer(bytes(12))
-        lab.dispatch(nir, header, lab.record(header, heap, {0: out.address}, {0: pyramid, 1: cube}), (1, 1, 1), (3, 1, 1))
+        out = lab.Buffer(bytes(32))
+        self.addCleanup(lab.upload, 0, bytes(4))       # what takes the levels from the fourth on, which neither texture has
+        lab.dispatch(nir, header, lab.record(header, heap, {0: out.address}, {0: pyramid, 1: cube}), (1, 1, 1), (8, 1, 1))
         first = lambda slot, layer, level: struct.unpack_from('<f', lab.download(slot, (4 >> level) ** 2 * 4, level, layer))[0]
         self.assertEqual([0, 1, 2], [first(pyramid, 0, level) for level in range(3)])
         self.assertEqual([0, 1, 2], [first(cube, 4, level) for level in range(3)])
-        self.assertEqual([0] * 3, [first(cube, 3, level) for level in range(3)])
+        for layer in (0, 3):
+            self.assertEqual([0] * 3, [first(cube, layer, level) for level in range(3)])
         self.assertEqual(0, first(other, 0, 0))
 
     def test_handles_from_memory_are_written(self):

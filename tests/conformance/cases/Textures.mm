@@ -832,6 +832,41 @@ kernel void run(texture2d<TYPE, access::read_write> image [[texture(0)]], device
     }
 }
 
+CASE("texture.levels-past-the-last") {
+    // A level that the texture does not have is nothing to write or to read, and least of all a level of another texture.
+    constexpr NSUInteger count = 64, side = 16;
+    MTLTextureDescriptor *levels = textureDescriptor(MTLPixelFormatR32Uint, side, side, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    levels.mipmapLevelCount = 3;
+    std::vector<id<MTLTexture>> images;
+    for (uint32_t i = 0; i < count; i++) {
+        images.push_back(texture(levels));
+        for (NSUInteger level = 0; level < 3; level++) fill(images[i], std::vector<uint32_t>(side * side, i + 1).data(), 4, level);
+    }
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(texture2d<uint, access::read_write> image [[texture(0)]], constant uint2 &range [[buffer(0)]],
+                device atomic_uint &seen [[buffer(1)]], uint2 at [[thread_position_in_grid]]) {
+    for (uint level = range.x; level < range.y; level++) {
+        if (image.read(at, level).x) atomic_fetch_add_explicit(&seen, 1, memory_order_relaxed);
+        image.write(uint4(1000), at, level);
+    }
+}
+)metal");
+    id<MTLBuffer> seen = buffer(4);
+    struct Range { uint32_t from, to; };
+    for (id<MTLTexture> image : images)
+        for (const Range range : {Range{3, 40}, Range{65535, 65536}})       // the second is the level before the first, in 16 bits
+            dispatch(state, MTLSizeMake(side, side, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setTexture:image atIndex:0];
+                [encoder setBytes:&range length:sizeof range atIndex:0];
+                [encoder setBuffer:seen offset:0 atIndex:1];
+            });
+    expect(!contents<uint32_t>(seen)[0], @"%u texels were read from levels that are not there", contents<uint32_t>(seen)[0]);
+    for (uint32_t i = 0; i < count; i++)
+        for (NSUInteger level = 0; level < 3; level++)
+            for (uint32_t texel : read<uint32_t>(images[i], level))
+                require(texel == i + 1, @"level %lu of texture %u of %lu holds %u, not %u", level, i, count, texel, i + 1);
+}
+
 CASE("texture.compare-and-exchange") {
     constexpr uint32_t threads = 4096, width = 7;
     MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatR32Uint, width, 1, MTLTextureUsageShaderRead | MTLTextureUsageShaderAtomic);

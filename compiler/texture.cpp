@@ -298,9 +298,17 @@ struct Image {
     glsl_sampler_dim dim;
     bool array;
 };
+// LEVEL is null for the first, which every texture has. One past the last is that of no texture, as if none were bound: behind the slots of a
+// texture's levels lie those of other textures.
 Image image(const Call &c, const Shape &s, nir_def *coordinate, nir_def *level = nullptr) {
+    auto *b = c.b();
     const Shape a = addressed(s);
-    return {c.t.writableSlot(c.operand(0), level), nir_pad_vec4(c.b(), coordinate), a.dim, a.array};
+    nir_def *slot = c.t.writableSlot(c.operand(0), level);
+    if (level) {
+        nir_def *levels = emit(c, nir_texop_query_levels, s, nir_type_int, nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, c.t.heapSlot(c.operand(0))));
+        slot = nir_bcsel(b, nir_ult(b, level, levels), slot, nir_imm_int(b, shader::writableSlot(0)));
+    }
+    return {slot, nir_pad_vec4(b, coordinate), a.dim, a.array};
 }
 
 // (texture, [sampler], [i32], coordinate, [face], [layer], [offset], level or sample, access); the sampler and the offset came with the
@@ -325,10 +333,11 @@ Value read(const Call &c) {
             coordinate = nir_iadd(b, coordinate, s.array ? append(b, offset, nir_imm_int(b, 0)) : offset);
         } else o.skip();
     }
+    const bool first = o.at + 1 >= c.count() || isZero(o.peek());
     nir_def *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
     if (sampler) coordinate = addressTexel(c, s, slot, coordinate, level, sampler);
     if (access == readWrite) {                         // through the level's writable view, to see what this function wrote
-        auto i = image(c, s, coordinate, level);
+        auto i = image(c, s, coordinate, first ? nullptr : level);
         nir_def *zero = nir_imm_int(b, 0);
         const auto type = nir_alu_type(number | 32);
         if (asksForResidency(c))
