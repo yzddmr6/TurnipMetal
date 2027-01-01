@@ -21,6 +21,8 @@ const uint32_t leaf[] = {
 #include "bvh/lbvh_generate_ir.spv.h"
 }, ploc[] = {
 #include "bvh/ploc_internal.spv.h"
+}, hploc[] = {
+#include "bvh/hploc_internal.spv.h"
 }, encodeNodes[] = {
 #include "bvh/encode.spv.h"
 }, updateNodes[] = {
@@ -80,8 +82,8 @@ inline VKAPI_ATTR VkResult VKAPI_CALL makePipeline(VkDevice handle, VkPipelineCa
 
 // A step of vk_acceleration_structure.c, as tu_CmdBuildAccelerationStructuresKHR has it compiled.
 inline void compile(PrintedDevice &device, vk_meta_object_key_type type, std::span<const uint32_t> code, size_t constants, bool unaligned,
-                    uint32_t flags = 0) {
-    const vk_acceleration_structure_build_args args = {.subgroup_size = device.vk.physical->properties.subgroupSize,
+                    uint32_t flags = 0, uint32_t subgroupOverride = 0) {
+    const vk_acceleration_structure_build_args args = {.subgroup_size = subgroupOverride ? subgroupOverride : device.vk.physical->properties.subgroupSize,
                                                        .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb)};
     const struct { vk_meta_object_key_type type; uint32_t flags; } key = {type, flags};
     device.key = {reinterpret_cast<const uint8_t *>(&key), sizeof key};
@@ -137,6 +139,7 @@ inline bool compile(const tu_compiler &compiler, uint32_t threads, const Emit &e
     compile(device, VK_META_OBJECT_KEY_LBVH_MAIN, lbvhMain, sizeof(lbvh_main_args), true);
     compile(device, VK_META_OBJECT_KEY_LBVH_GENERATE_IR, lbvhGenerate, sizeof(lbvh_generate_ir_args), true);
     compile(device, VK_META_OBJECT_KEY_PLOC, ploc, sizeof(ploc_args), false);
+    compile(device, VK_META_OBJECT_KEY_HPLOC, hploc, sizeof(hploc_args), false, 0, std::min(device.vk.physical->properties.subgroupSize, 64u));
     compile(device, "encode", encodeNodes, sizeof(encode_args));
     compile(device, "update", updateNodes, sizeof(update_args));
     compile(device, "header", writeHeader, sizeof(header_args));

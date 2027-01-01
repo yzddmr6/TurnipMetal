@@ -1,0 +1,186 @@
+From: scmmm <1354566808@qq.com>
+Subject: [PATCH] tu,bvh: pack internal and leaf node writes and cache update child AABBs
+
+Pack 64-byte tu_internal_node stores into 4x uvec4 writes instead of 57 byte
+and word stores, vectorize triangle leaf coordinate writes in update.comp, and
+pass the already-loaded child AABBs into encode_internal_node_core.
+---
+--- a/src/freedreno/vulkan/bvh/encode_internal.h
++++ b/src/freedreno/vulkan/bvh/encode_internal.h
+@@ -82,18 +82,29 @@
+ vk_aabb child_aabb(uint32_t child);
+ 
+ void
+-encode_internal_node(VOID_REF bvh, uint32_t children[8], uint32_t children_offset, uint child_count,
+-                     vk_aabb bounds, uint32_t bvh_offset, bool tlas)
++pack_child_mantissas(inout uint32_t w[16], uint32_t i, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, uint32_t b4, uint32_t b5)
+ {
+-   REF(tu_internal_node) dst_node = REF(tu_internal_node)(OFFSET(bvh, SIZEOF(tu_internal_node) * bvh_offset));
++   uint32_t base_w = 2u + (i >> 1u) * 3u;
++   if ((i & 1u) == 0u) {
++      w[base_w] |= (b0 << 16u) | (b1 << 24u);
++      w[base_w + 1u] = b2 | (b3 << 8u) | (b4 << 16u) | (b5 << 24u);
++   } else {
++      w[base_w + 2u] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
++      w[base_w + 3u] = b4 | (b5 << 8u);
++   }
++}
+ 
+-   DEREF(dst_node).id = children_offset;
++void
++encode_internal_node_core(VOID_REF bvh, uint32_t children[8], vk_aabb preloaded[8], bool use_preloaded,
++                          uint32_t children_offset, uint child_count, vk_aabb bounds, uint32_t bvh_offset, bool tlas)
++{
++   uint32_t w[16];
++   w[0] = children_offset;
+ 
+    u16vec3 base_bfloat = to_bfloat_round_down(bounds.min);
+    vec3 base_float = uintBitsToFloat(u32vec3(base_bfloat) << 16);
+-   DEREF(dst_node).bases[0] = base_bfloat.x;
+-   DEREF(dst_node).bases[1] = base_bfloat.y;
+-   DEREF(dst_node).bases[2] = base_bfloat.z;
++   w[1] = uint32_t(base_bfloat.x) | (uint32_t(base_bfloat.y) << 16u);
++   w[2] = uint32_t(base_bfloat.z);
+ 
+    vec3 children_max = subtract_round_up_approx(bounds.max, base_float);
+ 
+@@ -106,53 +117,60 @@
+     */
+    u16vec3 exponents = u16vec3((floatBitsToUint(children_max) + 0xffff) >> 23);
+    u8vec3 exponents_u8 = u8vec3(exponents);
+-   DEREF(dst_node).exponents[0] = exponents_u8.x;
+-   DEREF(dst_node).exponents[1] = exponents_u8.y;
+-   DEREF(dst_node).exponents[2] = exponents_u8.z;
+ 
+-   for (uint32_t i = 0; i < child_count; i++) {
+-      vk_aabb aabb = child_aabb(children[i]);
++   for (uint32_t i = 0; i < 8; i++) {
++      uint32_t b0 = 0xffu, b1 = 0xffu, b2 = 0xffu, b3 = 0u, b4 = 0u, b5 = 0u;
++      if (i < child_count) {
++         vk_aabb aabb = use_preloaded ? preloaded[i] : child_aabb(children[i]);
+ 
+-      /* Note: because we subtract from the minimum, we should never have a
+-       * negative value here.
+-       */
+-      vec3 child_min = subtract_round_down_approx(aabb.min, base_float);
+-      vec3 child_max = subtract_round_up_approx(aabb.max, base_float);
+-      
+-      u16vec3 child_min_exponents = u16vec3(floatBitsToUint(child_min) >> 23);
+-      u16vec3 child_max_exponents = u16vec3(floatBitsToUint(child_max) >> 23);
++         /* Note: because we subtract from the minimum, we should never have a
++          * negative value here.
++          */
++         vec3 child_min = subtract_round_down_approx(aabb.min, base_float);
++         vec3 child_max = subtract_round_up_approx(aabb.max, base_float);
+ 
+-      u16vec3 child_min_shift = u16vec3(16) + exponents - child_min_exponents;
+-      /* Divide the mantissa by 2**child_min_shift, rounding down */
+-      u8vec3 child_min_mantissas =
+-         mix(u8vec3(extract_mantissa(child_min) >> child_min_shift), u8vec3(0),
+-		       greaterThanEqual(child_min_shift, u16vec3(32)));
+-      u16vec3 child_max_shift = u16vec3(16) + exponents - child_max_exponents;
+-      /* Divide the mantissa by 2**child_max_shift, rounding up */
+-      u8vec3 child_max_mantissas =
+-         mix(u8vec3((extract_mantissa(child_max) + ((u32vec3(1u) << u32vec3(child_max_shift)) - 1)) >> child_max_shift),
+-             u8vec3(notEqual(extract_mantissa(child_max), u32vec3(0))),
+-             greaterThanEqual(child_max_shift, u16vec3(32)));
++         u16vec3 child_min_exponents = u16vec3(floatBitsToUint(child_min) >> 23);
++         u16vec3 child_max_exponents = u16vec3(floatBitsToUint(child_max) >> 23);
+ 
+-      DEREF(dst_node).mantissas[i][0][0] = child_min_mantissas.x;
+-      DEREF(dst_node).mantissas[i][0][1] = child_min_mantissas.y;
+-      DEREF(dst_node).mantissas[i][0][2] = child_min_mantissas.z;
+-      DEREF(dst_node).mantissas[i][1][0] = child_max_mantissas.x;
+-      DEREF(dst_node).mantissas[i][1][1] = child_max_mantissas.y;
+-      DEREF(dst_node).mantissas[i][1][2] = child_max_mantissas.z;
++         u16vec3 child_min_shift = u16vec3(16) + exponents - child_min_exponents;
++         /* Divide the mantissa by 2**child_min_shift, rounding down */
++         u8vec3 child_min_mantissas =
++            mix(u8vec3(extract_mantissa(child_min) >> child_min_shift), u8vec3(0),
++                greaterThanEqual(child_min_shift, u16vec3(32)));
++         u16vec3 child_max_shift = u16vec3(16) + exponents - child_max_exponents;
++         /* Divide the mantissa by 2**child_max_shift, rounding up */
++         u8vec3 child_max_mantissas =
++            mix(u8vec3((extract_mantissa(child_max) + ((u32vec3(1u) << u32vec3(child_max_shift)) - 1)) >> child_max_shift),
++                u8vec3(notEqual(extract_mantissa(child_max), u32vec3(0))),
++                greaterThanEqual(child_max_shift, u16vec3(32)));
++
++         b0 = uint32_t(child_min_mantissas.x);
++         b1 = uint32_t(child_min_mantissas.y);
++         b2 = uint32_t(child_min_mantissas.z);
++         b3 = uint32_t(child_max_mantissas.x);
++         b4 = uint32_t(child_max_mantissas.y);
++         b5 = uint32_t(child_max_mantissas.z);
++      }
++      pack_child_mantissas(w, i, b0, b1, b2, b3, b4, b5);
+    }
+ 
+-   for (uint32_t i = child_count; i < 8; i++) {
+-      DEREF(dst_node).mantissas[i][0][0] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][0][1] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][0][2] = uint8_t(0xff);
+-      DEREF(dst_node).mantissas[i][1][0] = uint8_t(0);
+-      DEREF(dst_node).mantissas[i][1][1] = uint8_t(0);
+-      DEREF(dst_node).mantissas[i][1][2] = uint8_t(0);
+-   }
++   w[14] |= (uint32_t(exponents_u8.x) << 16u) | (uint32_t(exponents_u8.y) << 24u);
++   uint32_t type_flags = tlas ? (TU_NODE_TYPE_TLAS >> 16u) : 0u;
++   w[15] = uint32_t(exponents_u8.z) | (uint32_t(child_count) << 8u) | (type_flags << 16u);
+ 
+-   DEREF(dst_node).child_count = uint8_t(child_count);
+-   DEREF(dst_node).type_flags = uint16_t(tlas ? (TU_NODE_TYPE_TLAS >> 16) : 0);
++   VOID_REF dst_base = OFFSET(bvh, SIZEOF(tu_internal_node) * bvh_offset);
++   DEREF(REF(uvec4)(OFFSET(dst_base, 0)))  = uvec4(w[0],  w[1],  w[2],  w[3]);
++   DEREF(REF(uvec4)(OFFSET(dst_base, 16))) = uvec4(w[4],  w[5],  w[6],  w[7]);
++   DEREF(REF(uvec4)(OFFSET(dst_base, 32))) = uvec4(w[8],  w[9],  w[10], w[11]);
++   DEREF(REF(uvec4)(OFFSET(dst_base, 48))) = uvec4(w[12], w[13], w[14], w[15]);
++}
++
++void
++encode_internal_node(VOID_REF bvh, uint32_t children[8], uint32_t children_offset, uint child_count,
++                     vk_aabb bounds, uint32_t bvh_offset, bool tlas)
++{
++   vk_aabb unused[8];
++   encode_internal_node_core(bvh, children, unused, false, children_offset, child_count, bounds, bvh_offset, tlas);
+ }
+ 
+ #endif
+--- a/src/freedreno/vulkan/bvh/update.comp
++++ b/src/freedreno/vulkan/bvh/update.comp
+@@ -68,9 +68,11 @@
+    if (any(isnan(corners[0])) || any(isnan(corners[1])) || any(isnan(corners[2])))
+       corners[0] = corners[1] = corners[2] = vec3(0.0);
+ 
+-   for (uint32_t i = 0; i < 3; i++)
+-      for (uint32_t comp = 0; comp < 3; comp++)
+-         DEREF(leaf).coords[i][comp] = corners[i][comp];
++   VOID_REF leaf_raw = VOID_REF(leaf);
++   DEREF(REF(uvec4)(OFFSET(leaf_raw, 0)))  = uvec4(id, floatBitsToUint(corners[0].x), floatBitsToUint(corners[0].y), floatBitsToUint(corners[0].z));
++   DEREF(REF(uvec4)(OFFSET(leaf_raw, 16))) = uvec4(floatBitsToUint(corners[1].x), floatBitsToUint(corners[1].y), floatBitsToUint(corners[1].z), floatBitsToUint(corners[2].x));
++   DEREF(leaf).coords[2][1] = corners[2].y;
++   DEREF(leaf).coords[2][2] = corners[2].z;
+ 
+    return vk_aabb(min(min(corners[0], corners[1]), corners[2]), max(max(corners[0], corners[1]), corners[2]));
+ }
+@@ -111,18 +113,20 @@
+ 
+       uint32_t first = DEREF(parent_node).id;
+       uint32_t children[8];
++      vk_aabb child_aabbs[8];
+       bounds = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+       for (uint32_t i = 0; i < 8; i++) {
+          children[i] = first + i;
+          if (i < child_count) {
+             vk_aabb child = child_aabb(children[i]);
++            child_aabbs[i] = child;
+             bounds.min = min(bounds.min, child.min);
+             bounds.max = max(bounds.max, child.max);
+          }
+       }
+ 
+       /* This writes the counts, too. */
+-      encode_internal_node(bvh, children, first, child_count, bounds, parent, false);
++      encode_internal_node_core(bvh, children, child_aabbs, true, first, child_count, bounds, parent, false);
+       node = parent;
+    }
+ }

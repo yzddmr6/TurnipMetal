@@ -1,0 +1,103 @@
+From: scmmm <1354566808@qq.com>
+Subject: [PATCH] tu,bvh: reduce global atomics with subgroup ops and coherent bvh_offset loads
+
+Merge per-invocation leaf bounds atomicMin/atomicMax and encode instance_flags
+atomicAnd across active subgroup lanes, and replace the spin-loop device
+memoryBarrier in encode.comp with acquire/release atomicLoad and atomicStore
+on bvh_offset.
+---
+--- a/src/vulkan/runtime/bvh/leaf.h
++++ b/src/vulkan/runtime/bvh/leaf.h
+@@ -261,11 +261,15 @@
+       atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
+ 
+    if (is_active) {
+-      atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
+-      atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
+-      atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(bounds.min.z));
+-      atomicMax(DEREF(args.header).max_bounds[0], to_emulated_float(bounds.max.x));
+-      atomicMax(DEREF(args.header).max_bounds[1], to_emulated_float(bounds.max.y));
+-      atomicMax(DEREF(args.header).max_bounds[2], to_emulated_float(bounds.max.z));
+-   }
+-}
++      vec3 sg_min = subgroupMin(bounds.min);
++      vec3 sg_max = subgroupMax(bounds.max);
++      if (subgroupElect()) {
++         atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(sg_min.x));
++         atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(sg_min.y));
++         atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(sg_min.z));
++         atomicMax(DEREF(args.header).max_bounds[0], to_emulated_float(sg_max.x));
++         atomicMax(DEREF(args.header).max_bounds[1], to_emulated_float(sg_max.y));
++         atomicMax(DEREF(args.header).max_bounds[2], to_emulated_float(sg_max.z));
++      }
++   }
++}
+--- a/src/freedreno/vulkan/bvh/encode.comp
++++ b/src/freedreno/vulkan/bvh/encode.comp
+@@ -102,12 +102,13 @@
+ 
+       coords = src.coords;
+       uint32_t geometry_id_and_flags = src.geometry_id_and_flags;
+-      if ((geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0) {
+-         atomicAnd(DEREF(dst_header).instance_flags, ~TU_INSTANCE_ALL_NONOPAQUE);
+-      } else {
++      bool is_opaque = (geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
++      if (!is_opaque)
+          type_flags |= TU_NODE_TYPE_NONOPAQUE;
+-         atomicAnd(DEREF(dst_header).instance_flags, ~TU_INSTANCE_ALL_OPAQUE);
+-      }
++      uint32_t clear_mask = (subgroupAny(is_opaque) ? TU_INSTANCE_ALL_NONOPAQUE : 0u) |
++                            (subgroupAny(!is_opaque) ? TU_INSTANCE_ALL_OPAQUE : 0u);
++      if (subgroupElect() && clear_mask != 0)
++         atomicAnd(DEREF(dst_header).instance_flags, ~clear_mask);
+       geometry_id = geometry_id_and_flags & 0xffffff;
+       id = src.triangle_id;
+       break;
+@@ -233,11 +234,9 @@
+    }
+ 
+    for (;;) {
+-      /* Make changes to the current node's BVH offset value visible. */
+-      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+-                    gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+-
+-      uint32_t bvh_offset = is_root_node ? 0 : DEREF(src_node).bvh_offset;
++      uint32_t bvh_offset = is_root_node ? 0 : atomicLoad(DEREF(src_node).bvh_offset,
++                                                          gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                                                          gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+       if (bvh_offset == VK_UNKNOWN_BVH_OFFSET)
+          continue;
+ 
+@@ -298,7 +297,9 @@
+                children[collapsed_child_index] = children[found_child_count];
+             }
+ 
+-            DEREF(child_node).bvh_offset = VK_NULL_BVH_OFFSET;
++            atomicStore(DEREF(child_node).bvh_offset, uint32_t(VK_NULL_BVH_OFFSET),
++                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+          } else
+             break;
+       }
+@@ -323,7 +324,9 @@
+ 
+          if (type == vk_ir_node_internal) {
+             REF(vk_ir_box_node) child_node = REF(vk_ir_box_node)OFFSET(args.intermediate_bvh, offset);
+-            DEREF(child_node).bvh_offset = dst_offset;
++            atomicStore(DEREF(child_node).bvh_offset, uint32_t(dst_offset),
++                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+          } else {
+             encode_leaf_node(type, args.intermediate_bvh + offset,
+                              args.output_bvh + SIZEOF(tu_internal_node) * dst_offset, dst_instances,
+@@ -341,9 +344,7 @@
+          }
+       }
+ 
+-      /* Make changes to the children's BVH offset value available to the other invocations. */
+-      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+-                    gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
++      /* Children bvh_offset updates were published with release-make-available atomicStore. */
+ 
+       if (found_child_count > 1 || found_child_count == 0)
+          encode_internal_node(args.output_bvh, children, children_offset, found_child_count,

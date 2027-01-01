@@ -2190,6 +2190,60 @@ static void structuresOfAnySizeAreBuiltAndCopied(Queue *queue) {
     free(device, input);
 }
 
+// Default, refittable, and instance BVH builds use HPLOC (subgroup_size <= 64); PreferFastIntersection keeps 1024-thread PLOC;
+// PreferFastBuild stays on LBVH.
+static void buildTypeSelectsHplocOrPlocByUsage(Queue *queue) {
+    CHECK(device->limits.rayTracing);
+    constexpr uint32_t count = 1000u, hplocSubgroup = 64u, plocWorkgroup = 1024u;
+    const Allocation input = allocation(64);
+    const struct {
+        VkAccelerationStructureGeometryKHR geometry;
+        VkBuildAccelerationStructureFlagsKHR flags;
+        bool expectPloc;
+        bool expectHploc;
+    } cases[] = {
+        {triangles(input.address), 0, false, true},
+        {triangles(input.address), VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR, false, true},
+        {instances(input.address), 0, false, true},
+        {triangles(input.address), VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, true, false},
+        {triangles(input.address), VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR, true, false},
+        {triangles(input.address), VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, false, false},
+    };
+    for (const auto &c : cases) {
+        Build build = {.geometries = {&c.geometry, 1}, .primitives = &count, .flags = c.flags};
+        const BuildSizes needed = sizes(device, build);
+        const Allocation structure = allocation(needed.structure, Storage::Private, structureAlignment), scratch = allocation(needed.scratch);
+        VkCommandBuffer buffer = commands();
+        CHECK(adreno::build(device, buffer, build, structure.address, scratch.address));
+        CHECK(run(queue, buffer));
+        unsigned plocDispatches = 0, hplocFills = 0, subgroupDispatches = 0;
+        Streams streams([&](const Packet &packet) {
+            if (packet.opcode == CP_BLIT) hplocFills++;
+            if (packet.opcode != CP_EXEC_CS) return;
+            const uint32_t localX = field(packet.registers.at(REG_A7XX_SP_CS_NDRANGE_0), 2, 10) + 1;
+            if (localX == plocWorkgroup) plocDispatches++;
+            if (localX <= hplocSubgroup && packet.payload[1] == DIV_ROUND_UP(count, hplocSubgroup) && packet.payload[2] == 1 && packet.payload[3] == 1)
+                subgroupDispatches++;
+        });
+        streams.run(fake::jobs.back());
+        CHECK((plocDispatches > 0) == c.expectPloc);
+        CHECK((hplocFills > 0) == c.expectHploc);
+        CHECK(!c.expectHploc || subgroupDispatches > 0);
+        recycle(device, buffer);
+        if (c.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) {
+            build.refits = true;
+            buffer = commands();
+            CHECK(adreno::build(device, buffer, build, structure.address, scratch.address));
+            CHECK(run(queue, buffer));
+            recycle(device, buffer);
+        }
+        free(device, structure);
+        free(device, scratch);
+    }
+    free(device, input);
+}
+
 // ---- running
 
 static void aJobNamesWhatItTouches(Queue *queue) {
@@ -2489,6 +2543,7 @@ int main(int, char **arguments) {
     argumentsAreCopied(queue);
     stepsHaveAThreadForEveryTexel(queue);
     structuresOfAnySizeAreBuiltAndCopied(queue);
+    buildTypeSelectsHplocOrPlocByUsage(queue);
     aJobNamesWhatItTouches(queue);
     aJobEndsWhereACommandBufferDoes(queue);
     aSubmissionNamesAnyNumberOfSurfaces(queue);

@@ -1,0 +1,42 @@
+From: scmmm <1354566808@qq.com>
+Subject: [PATCH] tu,bvh: use HPLOC for default, refittable, and instance BVH builds
+
+Use HPLOC (clamped to subgroup_size <= 64) for default, refittable, and
+instance structures while retaining PLOC when the caller requests
+VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+(MTLAccelerationStructureUsagePreferFastIntersection).
+---
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -170,11 +170,16 @@
+ tu_get_build_config(VkDevice device,
+                     struct vk_acceleration_structure_build_state *state)
+ {
++   const bool fast_trace =
++      state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
++
+    /* An update keeps the tree, which is worth a good one, then. */
+    if (state->config.updateable && state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH &&
+        state->leaf_node_count > 4 &&
+        !(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+-      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_PLOC;
++      state->config.internal_type = fast_trace ? VK_INTERNAL_BUILD_TYPE_PLOC : VK_INTERNAL_BUILD_TYPE_HPLOC;
++   else if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC && !fast_trace)
++      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+ }
+ 
+ static void
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -1151,6 +1151,11 @@
+                      struct vk_acceleration_structure_build_state *states,
+                      uint32_t build_count, uint32_t build_flags)
+ {
++   struct vk_acceleration_structure_build_args hploc_args_val = *args;
++   if (hploc_args_val.subgroup_size > 64)
++      hploc_args_val.subgroup_size = 64;
++   args = &hploc_args_val;
++
+    VkPipeline pipeline;
+    VkPipelineLayout layout;
+ 
