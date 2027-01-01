@@ -73,6 +73,11 @@ constexpr Entry entries[] = {
     // RenderBox draws to these for an opaque layer. The second has the curve that the first lacks: QuartzCore reads both as the first.
     texel(RGB8_444_2P, VK_FORMAT_R8G8B8A8_UNORM, 0),
     texel(YCBCR8_444_2P_sRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 0),
+    // Single-plane 10-bit unorm in the high bits of 16-bit words (e.g. planes of 'xf20').
+    texel(R10Unorm_X6, VK_FORMAT_R16_SFLOAT, 0),
+    texel(R10Unorm_X6_sRGB, VK_FORMAT_R16_SFLOAT, 0),
+    texel(RG10Unorm_X12, VK_FORMAT_R16G16_SFLOAT, 0),
+    texel(RG10Unorm_X12_sRGB, VK_FORMAT_R16G16_SFLOAT, 0),
     texel(MTLPixelFormatRG32Uint, VK_FORMAT_R32G32_UINT, 8, Values::Unsigned),
     texel(MTLPixelFormatRG32Sint, VK_FORMAT_R32G32_SINT, 8, Values::Signed),
     texel(MTLPixelFormatRG32Float, VK_FORMAT_R32G32_SFLOAT, 8),
@@ -159,6 +164,10 @@ constexpr CodedEntry codedEntries[] = {
     {MTLPixelFormatBGRA10_XR_sRGB, extended(VK_FORMAT_R16G16B16A16_UNORM, 8, Codes::ExtendedWords, true)},
     {MTLPixelFormatBGR10_XR, extended(VK_FORMAT_A2R10G10B10_UNORM_PACK32, 4, Codes::Extended, false)},
     {MTLPixelFormatBGR10_XR_sRGB, extended(VK_FORMAT_A2R10G10B10_UNORM_PACK32, 4, Codes::Extended, true)},
+    {R10Unorm_X6, {VK_FORMAT_R16_UNORM, 2, MTLPixelFormatInvalid, 1, 1, Codes::Unorm10, 10, false}},
+    {R10Unorm_X6_sRGB, {VK_FORMAT_R16_UNORM, 2, MTLPixelFormatInvalid, 1, 1, Codes::Unorm10, 10, true}},
+    {RG10Unorm_X12, {VK_FORMAT_R16G16_UNORM, 4, MTLPixelFormatInvalid, 1, 1, Codes::Unorm10, 10, false}},
+    {RG10Unorm_X12_sRGB, {VK_FORMAT_R16G16_UNORM, 4, MTLPixelFormatInvalid, 1, 1, Codes::Unorm10, 10, true}},
 };
 
 constexpr size_t lastFormat = 640;
@@ -180,11 +189,13 @@ MTLPixelFormat twin(MTLPixelFormat metal) {
     case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
     case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC7_RGBAUnorm:
     case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8A1:
+    case R10Unorm_X6: case RG10Unorm_X12:
         return MTLPixelFormat(metal + 1);
     case MTLPixelFormatR8Unorm_sRGB: case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC2_RGBA_sRGB:
     case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC7_RGBAUnorm_sRGB: case MTLPixelFormatEAC_RGBA8_sRGB:
     case MTLPixelFormatETC2_RGB8_sRGB: case MTLPixelFormatETC2_RGB8A1_sRGB:
+    case R10Unorm_X6_sRGB: case RG10Unorm_X12_sRGB:
         return MTLPixelFormat(metal - 1);
     default: break;
     }
@@ -267,6 +278,12 @@ shader::TextureCodes decoding(const Coded &coded, YCbCrMatrix matrix, bool fullR
         codes.alpha[0] = word;
         codes.alpha[1] = black;
         break;
+    case Codes::Unorm10: {
+        constexpr float unorm = 65535.0f / 64 / 1023;
+        const int channels = coded.texelBytes / 2;
+        for (int channel = 0; channel < channels; channel++) codes.matrix[channel][channel] = unorm;
+        break;
+    }
     }
     if (coded.second == MTLPixelFormatR8Unorm) {
         codes.planeIsAlpha = 1;
@@ -291,6 +308,16 @@ float fromLinear(float value) {
 }  // namespace
 
 void decode(const Coded &coded, const char *codes, __fp16 (&color)[4]) {
+    if (coded.codes == Codes::Unorm10) {
+        const int channels = coded.texelBytes / 2;
+        uint16_t words[2] = {};
+        memcpy(words, codes, coded.texelBytes);
+        for (int channel = 0; channel < 4; channel++) {
+            const float value = channel < channels ? float(words[channel] >> 6) / 1023 : channel == 3 ? 1.0f : 0.0f;
+            color[channel] = coded.srgb && channel < channels ? toLinear(value) : value;
+        }
+        return;
+    }
     uint32_t channels[4] = {0, 0, 0, 894};
     if (coded.codes == Codes::ExtendedWords) {
         uint16_t words[4];
@@ -308,6 +335,16 @@ void decode(const Coded &coded, const char *codes, __fp16 (&color)[4]) {
 }
 
 void encode(const Coded &coded, const __fp16 (&color)[4], char *codes) {
+    if (coded.codes == Codes::Unorm10) {
+        const int channels = coded.texelBytes / 2;
+        uint16_t words[2] = {};
+        for (int channel = 0; channel < channels; channel++) {
+            const float value = coded.srgb ? fromLinear(color[channel]) : float(color[channel]);
+            words[channel] = uint16_t(uint32_t(lrintf(std::clamp(value, 0.0f, 1.0f) * 1023)) << 6);
+        }
+        memcpy(codes, words, coded.texelBytes);
+        return;
+    }
     uint32_t channels[4];
     for (int channel = 0; channel < 4; channel++) {
         const float value = coded.srgb && channel < 3 ? fromLinear(color[channel]) : color[channel];

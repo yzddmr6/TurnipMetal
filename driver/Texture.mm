@@ -94,7 +94,9 @@ SurfacePixels pixelsOf(IOSurfaceRef surface, NSUInteger plane) {
 adreno::CodedRows::Layout layoutOf(const format::Coded &coded) {
     using Layout = adreno::CodedRows::Layout;
     if (coded.codes == format::Codes::Extended) return Layout::Packed;
-    return coded.codes == format::Codes::ExtendedWords ? Layout::Words : Layout::Planes;
+    if (coded.codes == format::Codes::ExtendedWords) return Layout::Words;
+    if (coded.codes == format::Codes::Unorm10) return coded.texelBytes == 2 ? Layout::Unorm10 : Layout::Unorm10x2;
+    return Layout::Planes;
 }
 
 // What a compressed '&BGA' surface holds, see SurfacePixels.h. There is no such format with sRGB's curve.

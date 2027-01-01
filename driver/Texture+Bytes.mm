@@ -65,25 +65,40 @@ uint32_t tenBit(uint32_t texel) {
     if (!coded) return [self move:bytes as:info bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage region:region level:level slice:slice toTexture:toTexture];
 
     // The image holds the colours that the codes are for.
-    using Color = __fp16[4];
+    const MTLPixelFormat backing = info.format == VK_FORMAT_R16_SFLOAT ? MTLPixelFormatR16Float
+                                 : info.format == VK_FORMAT_R16G16_SFLOAT ? MTLPixelFormatRG16Float
+                                 : MTLPixelFormatRGBA16Float;
+    const format::Info backingInfo = format::info(backing);
+    const NSUInteger channels = backingInfo.blockBytes / sizeof(__fp16);
     const NSUInteger colorsPerImage = region.size.width * rows;
-    const auto colors = std::make_unique<Color[]>(colorsPerImage * region.size.depth);
+    const auto colors = std::make_unique<__fp16[]>(colorsPerImage * region.size.depth * channels);
     const auto forEach = [&](auto &&convert) {
         for (NSUInteger z = 0; z < region.size.depth; z++)
             for (NSUInteger y = 0; y < rows; y++)
                 for (NSUInteger x = 0; x < region.size.width; x++)
-                    convert(colors[z * colorsPerImage + y * region.size.width + x], bytes + z * bytesPerImage + y * bytesPerRow + x * info.blockBytes);
+                    convert(&colors[(z * colorsPerImage + y * region.size.width + x) * channels],
+                            bytes + z * bytesPerImage + y * bytesPerRow + x * info.blockBytes);
     };
-    if (toTexture) forEach([&](Color &color, const char *codes) { format::decode(*coded, codes, color); });
+    if (toTexture)
+        forEach([&](__fp16 *pixel, const char *codes) {
+            __fp16 color[4];
+            format::decode(*coded, codes, color);
+            memcpy(pixel, color, channels * sizeof(__fp16));
+        });
     [self move:reinterpret_cast<char *>(colors.get())
-                   as:format::info(MTLPixelFormatRGBA16Float)
-          bytesPerRow:region.size.width * sizeof(Color)
-        bytesPerImage:colorsPerImage * sizeof(Color)
+                   as:backingInfo
+          bytesPerRow:region.size.width * backingInfo.blockBytes
+        bytesPerImage:colorsPerImage * backingInfo.blockBytes
                region:region
                 level:level
                 slice:slice
             toTexture:toTexture];
-    if (!toTexture) forEach([&](const Color &color, char *codes) { format::encode(*coded, color, codes); });
+    if (!toTexture)
+        forEach([&](const __fp16 *pixel, char *codes) {
+            __fp16 color[4] = {0, 0, 0, 1};
+            memcpy(color, pixel, channels * sizeof(__fp16));
+            format::encode(*coded, color, codes);
+        });
 }
 
 // Texels as the image holds them.

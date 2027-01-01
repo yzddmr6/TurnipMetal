@@ -15,7 +15,9 @@ constexpr MTLPixelFormat YCBCR8_420_2P = MTLPixelFormat(500), YCBCR8_422_2P = MT
                          RGB10_420_2P = MTLPixelFormat(543), RGB10_422_2P = MTLPixelFormat(544), RGB10_444_2P = MTLPixelFormat(545),
                          YCBCR8_420_2P_sRGB = MTLPixelFormat(520), YCBCR8_422_2P_sRGB = MTLPixelFormat(522),
                          YCBCR8_444_2P_sRGB = MTLPixelFormat(523),
-                         RGB10A8_2P_XR10 = MTLPixelFormat(550), RGB10A8_2P_XR10_sRGB = MTLPixelFormat(551);
+                         RGB10A8_2P_XR10 = MTLPixelFormat(550), RGB10A8_2P_XR10_sRGB = MTLPixelFormat(551),
+                         R10Unorm_X6 = MTLPixelFormat(576), R10Unorm_X6_sRGB = MTLPixelFormat(577),
+                         RG10Unorm_X12 = MTLPixelFormat(578), RG10Unorm_X12_sRGB = MTLPixelFormat(579);
 
 enum class Values : uint8_t { Float, Unsigned, Signed };
 
@@ -33,7 +35,7 @@ inline bool isPacked(const Info &format) { return format.format >= VK_FORMAT_R4G
 MTLPixelFormat twin(MTLPixelFormat);                   // the same texels with the other transfer function, linear or sRGB; or itself
 
 // How a surface holds a format whose texels are codes, see shader::TextureCodes, or none for one that holds colours.
-enum class Codes : uint8_t { YCbCr, Components, Extended, ExtendedWords };
+enum class Codes : uint8_t { YCbCr, Components, Extended, ExtendedWords, Unorm10 };
 struct Coded {
     VkFormat format;                                   // of the first plane
     uint8_t texelBytes;

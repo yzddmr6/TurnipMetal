@@ -25,6 +25,8 @@ struct CodedRows {
         Packed,                                        // red, green and blue in 10 bits each; alpha is a byte in the second plane, if there is one
         Words,                                         // blue, green, red and alpha in the high bits of 16 each
         Planes,                                        // green in a byte, blue and red in two of the second plane; no extended range
+        Unorm10,                                       // red in the high 10 bits of a 16-bit word
+        Unorm10x2,                                     // red and green in the high 10 bits of two 16-bit words
     };
     uint64_t first, second;                            // addresses of the planes' first texels, or none
     uint32_t firstBytesPerRow, secondBytesPerRow;

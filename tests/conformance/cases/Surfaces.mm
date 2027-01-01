@@ -40,6 +40,7 @@ IOSurfaceRef twoPlanes(NSUInteger width, NSUInteger height, uint32_t format, NSU
 // Ten bits of red, green and blue, and alpha in a plane of its own.
 IOSurfaceRef extendedSurface(NSUInteger width, NSUInteger height) { return twoPlanes(width, height, 'b3a8', 4, 1); }
 constexpr NSUInteger RGB10A8_2P_XR10 = 550;                // which Metal's public header does not name
+constexpr NSUInteger R10Unorm_X6 = 576, R10Unorm_X6_sRGB = 577, RG10Unorm_X12 = 578, RG10Unorm_X12_sRGB = 579;
 
 id<MTLTexture> textureOf(IOSurfaceRef surface, MTLPixelFormat format, NSUInteger plane = 0) {
     MTLTextureDescriptor *descriptor = textureDescriptor(format, IOSurfaceGetWidthOfPlane(surface, plane), IOSurfaceGetHeightOfPlane(surface, plane),
@@ -201,6 +202,103 @@ fragment float4 f(float4 position [[position]], texture2d<float> luma [[texture(
     });
     expectPixels(image, @"both planes", ^Color(int, int) { return {64 / 255.f, 100 / 255.f, 200 / 255.f, 1}; }, 0.002f);
     CFRelease(video);
+}
+
+CASE("surface.unorm10-planes") {
+    // Biplanar 10-bit 'xf20' planes opened as R10Unorm_X6 (576) and RG10Unorm_X12 (578), both read-only and writable (usage 0x17).
+    constexpr NSUInteger width = 72, height = 36, row = 144;
+    constexpr NSUInteger plane0Size = row * height, plane1Size = row * (height / 2);
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height), (id)kIOSurfacePixelFormat: @(uint32_t('xf20')),
+        (id)kIOSurfaceAllocSize: @(plane0Size + plane1Size),
+        (id)kIOSurfacePlaneInfo: @[
+            @{(id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height), (id)kIOSurfacePlaneBytesPerElement: @2,
+              (id)kIOSurfacePlaneBytesPerRow: @(row), (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(plane0Size)},
+            @{(id)kIOSurfacePlaneWidth: @(width / 2), (id)kIOSurfacePlaneHeight: @(height / 2), (id)kIOSurfacePlaneBytesPerElement: @4,
+              (id)kIOSurfacePlaneBytesPerRow: @(row), (id)kIOSurfacePlaneOffset: @(plane0Size), (id)kIOSurfacePlaneSize: @(plane1Size)},
+        ],
+    });
+    require(surface, @"no xf20 surface");
+    {
+        Locked bytes(surface, true);
+        for (size_t y = 0; y < height; y++)
+            for (size_t x = 0; x < width; x++) bytes.at<uint16_t>(x, y, 0) = uint16_t(700u << 6);
+        for (size_t y = 0; y < height / 2; y++)
+            for (size_t x = 0; x < width / 2; x++) {
+                bytes.at<uint16_t>(2 * x, y, 1) = uint16_t(256u << 6);
+                bytes.at<uint16_t>(2 * x + 1, y, 1) = uint16_t(900u << 6);
+            }
+    }
+    auto openPlane = [&](MTLPixelFormat fmt, NSUInteger plane, MTLTextureUsage usage) {
+        MTLTextureDescriptor *d = textureDescriptor(fmt, IOSurfaceGetWidthOfPlane(surface, plane), IOSurfaceGetHeightOfPlane(surface, plane), usage);
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t = [device newTextureWithDescriptor:d iosurface:surface plane:plane];
+        require(t, @"no texture for format %lu plane %lu usage %#lx", fmt, plane, usage);
+        return t;
+    };
+    id<MTLRenderPipelineState> sampleBoth = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 f(float4 position [[position]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]]) {
+    constexpr sampler s(filter::nearest);
+    float2 at = position.xy / float2(luma.get_width(), luma.get_height());
+    return float4(luma.sample(s, at).x, chroma.sample(s, at).xy, 1);
+}
+)metal");
+    // 1. Read-only textures over 'xf20' planes.
+    id<MTLTexture> roLuma = openPlane(MTLPixelFormat(R10Unorm_X6), 0, MTLTextureUsageShaderRead);
+    id<MTLTexture> roChroma = openPlane(MTLPixelFormat(RG10Unorm_X12), 1, MTLTextureUsageShaderRead);
+    id<MTLTexture> out = target(width, height);
+    render(passTo(out), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:sampleBoth];
+        [encoder setFragmentTexture:roLuma atIndex:0];
+        [encoder setFragmentTexture:roChroma atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(out, @"read-only xf20 planes", ^Color(int, int) { return {700 / 1023.f, 256 / 1023.f, 900 / 1023.f, 1}; }, 0.002f);
+
+    // 2. Writable textures (usage 0x17 as used by Photos): read existing data, draw new values, check IOSurface writeback.
+    const MTLTextureUsage rwUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> rwLuma = openPlane(MTLPixelFormat(R10Unorm_X6), 0, rwUsage);
+    id<MTLTexture> rwChroma = openPlane(MTLPixelFormat(RG10Unorm_X12), 1, rwUsage);
+    render(passTo(out), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:sampleBoth];
+        [encoder setFragmentTexture:rwLuma atIndex:0];
+        [encoder setFragmentTexture:rwChroma atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(out, @"writable xf20 decode", ^Color(int, int) { return {700 / 1023.f, 256 / 1023.f, 900 / 1023.f, 1}; }, 0.002f);
+
+    submit(^(id<MTLCommandBuffer> commands) {
+        [[commands renderCommandEncoderWithDescriptor:passTo(rwLuma, MTLClearColorMake(400 / 1023., 0, 0, 1))] endEncoding];
+        [[commands renderCommandEncoderWithDescriptor:passTo(rwChroma, MTLClearColorMake(120 / 1023., 880 / 1023., 0, 1))] endEncoding];
+    });
+    {
+        Locked bytes(surface);
+        uint16_t y0 = bytes.at<uint16_t>(0, 0, 0), y1 = bytes.at<uint16_t>(width - 1, height - 1, 0);
+        expect(y0 == (400u << 6) && y1 == (400u << 6), @"luma wrote %u and %u (expected %u)", y0 >> 6, y1 >> 6, 400u);
+        uint16_t cb = bytes.at<uint16_t>(2 * (width / 2 - 1), height / 2 - 1, 1);
+        uint16_t cr = bytes.at<uint16_t>(2 * (width / 2 - 1) + 1, height / 2 - 1, 1);
+        expect(cb == (120u << 6) && cr == (880u << 6), @"chroma wrote (%u, %u), expected (120, 880)", cb >> 6, cr >> 6);
+    }
+
+    // 3. sRGB twin views and non-surface CPU replaceRegion/getBytes round-trip.
+    id<MTLTexture> srgbLuma = [rwLuma newTextureViewWithPixelFormat:MTLPixelFormat(R10Unorm_X6_sRGB)];
+    require(srgbLuma, @"no sRGB view over R10Unorm_X6");
+    id<MTLTexture> srgbChroma = [rwChroma newTextureViewWithPixelFormat:MTLPixelFormat(RG10Unorm_X12_sRGB)];
+    require(srgbChroma, @"no sRGB view over RG10Unorm_X12");
+    MTLTextureDescriptor *plain = textureDescriptor(MTLPixelFormat(RG10Unorm_X12), 4, 4, MTLTextureUsageShaderRead);
+    plain.storageMode = MTLStorageModeShared;
+    id<MTLTexture> nonSurface = [device newTextureWithDescriptor:plain];
+    require(nonSurface, @"no non-surface RG10Unorm_X12 texture");
+    uint16_t src[4 * 4 * 2], dst[4 * 4 * 2] = {};
+    for (int i = 0; i < 4 * 4; i++) {
+        src[2 * i] = uint16_t(333u << 6);
+        src[2 * i + 1] = uint16_t(777u << 6);
+    }
+    [nonSurface replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:src bytesPerRow:4 * 4];
+    [nonSurface getBytes:dst bytesPerRow:4 * 4 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+    expect(dst[0] == (333u << 6) && dst[1] == (777u << 6), @"non-surface round-trip got (%u, %u)", dst[0] >> 6, dst[1] >> 6);
+    CFRelease(surface);
 }
 
 CASE("surface.rows-of-16-bytes") {
