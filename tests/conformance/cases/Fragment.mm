@@ -250,6 +250,45 @@ fragment float4 f() { return 1; }
     for (int i = 0; i < 4; i++) expect(result[i] == expected[i], @"result %d is %#llx, not %#llx", i, result[i], expected[i]);
 }
 
+CASE("fragment.visibility-results-many-and-reused") {
+    // Enough queries to span multiple pools, coalesce contiguous copies, preserve non-contiguous gaps and overwrites, and reuse recycled pools.
+    id<MTLRenderPipelineState> state = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id, 0.5); }
+fragment float4 f() { return 1; }
+)metal");
+    constexpr NSUInteger count = 300;
+    id<MTLBuffer> results = buffer((count + 4) * sizeof(uint64_t));
+    MTLRenderPassDescriptor *pass = passTo(target(64, 64));
+    pass.visibilityResultBuffer = results;
+    for (NSUInteger round = 1; round <= 2; round++) {
+        memset(results.contents, 0x55, results.length);
+        render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setRenderPipelineState:state];
+            for (NSUInteger i = 0; i < count; i++) {
+                const NSUInteger h = (i + round) % 64 + 1;
+                [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * sizeof(uint64_t)];
+                [encoder setScissorRect:{0, 0, 1, h}];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            // Non-contiguous gap at count, and overwrite of slot 0.
+            [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(count + 1) * sizeof(uint64_t)];
+            [encoder setScissorRect:{0, 0, 2, round}];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            [encoder setScissorRect:{0, 0, 3, round}];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        });
+        const uint64_t *result = contents<uint64_t>(results);
+        expect(result[0] == 3 * round, @"round %lu overwritten slot 0 is %llu", round, result[0]);
+        for (NSUInteger i = 1; i < count; i++) {
+            const uint64_t want = (i + round) % 64 + 1;
+            expect(result[i] == want, @"round %lu slot %lu is %llu, not %llu", round, i, result[i], want);
+        }
+        expect(result[count] == 0x5555555555555555, @"round %lu gap slot was touched: %#llx", round, result[count]);
+        expect(result[count + 1] == 2 * round, @"round %lu post-gap slot is %llu", round, result[count + 1]);
+    }
+}
+
 CASE("fragment.primitive-id-and-barycentrics") {
     if (!device.supportsShaderBarycentricCoordinates) refused(@"supportsShaderBarycentricCoordinates is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(

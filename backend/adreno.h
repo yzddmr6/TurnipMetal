@@ -96,6 +96,10 @@ ShaderLink link(ShaderCode *);
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
 
+constexpr uint32_t queriesPerPool = 256;
+VkQueryPool takeQueries(Device *);                     // occlusion queries, up to queriesPerPool; null without memory
+void recycle(Device *, VkQueryPool);                   // once its submission is done or abandoned
+
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];
     uint32_t threadgroups[3];                          // or, when indirect is set, read from there
@@ -127,6 +131,7 @@ void copy(VkCommandBuffer, uint64_t from, VkImage to, const VkBufferImageCopy &)
 void copy(VkCommandBuffer, VkImage from, uint64_t to, const VkBufferImageCopy &);
 void fill(VkCommandBuffer, const Memory &, uint32_t word);
 void copyResult(VkCommandBuffer, VkQueryPool, uint32_t query, uint64_t to);         // 64 bits, once there is one
+void copyResults(VkCommandBuffer, VkQueryPool, uint32_t first, uint32_t count, uint64_t to);
 // Adds it to the 64 bits that the command processor finds at TO, by way of as many at SCRATCH.
 void addResult(VkCommandBuffer, VkQueryPool, uint32_t query, uint64_t scratch, uint64_t to);
 // The time when the GPU gets here, or when everything before is done; see hostTime. A pass in tile memory has the time of its last tile.

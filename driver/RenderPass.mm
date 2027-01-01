@@ -371,7 +371,15 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         if (!part->meshes.empty())                     // what is there for every stage is there for theirs
             for (const auto &[memory, access] : part->accesses.entries())
                 hazards.access(memory, access.reads & bit(UnitVertex) ? bit(UnitCompute) : 0, access.writes & bit(UnitVertex) ? bit(UnitCompute) : 0);
-        for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
+        for (size_t i = 0; i < part->queries.size();) {
+            const PassPart::Query &first = part->queries[i];
+            uint32_t count = 1;
+            while (i + count < part->queries.size() &&
+                   part->queries[i + count].pool == first.pool &&
+                   part->queries[i + count].index == first.index + count) count++;
+            vkCmdResetQueryPool(commands, first.pool, first.index, count);
+            i += count;
+        }
     }
     const bool partial = onlyLoads();
     if (matters || !partial) {
@@ -445,10 +453,21 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         recording.upkeep.retain(_visibility);
     }
     for (PassPart *part : parts) {
-        for (const PassPart::Query &query : part->queries) {
-            const uint64_t result = _visibility->_address + query.offset;
-            if (_accumulates) adreno::addResult(commands, query.pool, query.index, recording.upkeep.allocate(sizeof result).address, result);
-            else adreno::copyResult(commands, query.pool, query.index, result);
+        for (size_t i = 0; i < part->queries.size();) {
+            const PassPart::Query &first = part->queries[i];
+            const uint64_t result = _visibility->_address + first.offset;
+            if (_accumulates) {
+                adreno::addResult(commands, first.pool, first.index, recording.upkeep.allocate(sizeof result).address, result);
+                i++;
+            } else {
+                uint32_t count = 1;
+                while (i + count < part->queries.size() &&
+                       part->queries[i + count].pool == first.pool &&
+                       part->queries[i + count].index == first.index + count &&
+                       part->queries[i + count].offset == first.offset + count * sizeof(uint64_t)) count++;
+                adreno::copyResults(commands, first.pool, first.index, count, result);
+                i += count;
+            }
         }
         for (const PassPart::FenceUse &update : part->updates) recording.updateFence(update.fence, update.units);
         recording.upkeep.absorb(std::move(part->upkeep));
