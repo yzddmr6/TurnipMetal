@@ -1,0 +1,157 @@
+From: scmmm <1354566808@qq.com>
+Subject: [PATCH] tu: gate ubwc_coherency_quirk cache clean on shader image writes
+
+Track whether compiled shaders perform storage image stores or atomics
+and record per-stage image-write activity on the command buffer so pure
+buffer compute chains skip redundant FD_CACHE_CLEAN barriers on a8xx
+while preserving the UBWC fast-clear coherency clean whenever a shader
+actually writes an image.
+---
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -91,6 +91,7 @@
+     * rewritten to equal the layer.
+     */
+    bool per_layer_viewport;
++   bool writes_images;
+ 
+    union {
+       struct {
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3502,6 +3502,7 @@
+    io.u32(shader->view_mask);
+    io.u8(shader->active_desc_sets);
+    io.boolean(shader->per_layer_viewport);
++   io.boolean(shader->writes_images);
+ 
+    io.variant(shader->variant);
+ 
+@@ -3800,6 +3801,32 @@
+             key->read_only_input_attachments, key->dynamic_renderpass,
+             &const_allocs);
+ 
++   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++         case nir_intrinsic_image_store:
++         case nir_intrinsic_image_atomic:
++         case nir_intrinsic_image_atomic_swap:
++         case nir_intrinsic_image_deref_store:
++         case nir_intrinsic_image_deref_atomic:
++         case nir_intrinsic_image_deref_atomic_swap:
++         case nir_intrinsic_bindless_image_store:
++         case nir_intrinsic_bindless_image_atomic:
++         case nir_intrinsic_bindless_image_atomic_swap:
++            shader->writes_images = true;
++            break;
++         default:
++            break;
++         }
++         if (shader->writes_images)
++            break;
++      }
++      if (shader->writes_images)
++         break;
++   }
++
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+    struct ir3_shader_nir_options nir_options;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -539,6 +539,8 @@
+    bool per_layer_viewport;
+    /* See tu_pipeline::fake_single_viewport */
+    bool fake_single_viewport;
++   /* Bit 0: graphics shader wrote an image; bit 1: compute shader wrote an image. */
++   uint8_t shader_wrote_image_stages;
+ 
+    /* If per_layer_viewport is true, the maximum number of layers rendered to.
+     * We need to save this because we might not necessarily know the number of
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7116,6 +7116,7 @@
+ 
+          cmd->state.total_renderpasses += secondary->state.total_renderpasses;
+          cmd->state.total_dispatches += secondary->state.total_dispatches;
++         cmd->state.shader_wrote_image_stages |= secondary->state.shader_wrote_image_stages;
+       }
+ 
+       util_dynarray_append_dynarray(&cmd->set0_base_points,
+@@ -9501,6 +9502,13 @@
+       CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(static_cast<enum a4xx_index_size>(cmd->state.index_size)) |
+       CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY);
+ 
++   for (unsigned s = 0; s < MESA_SHADER_COMPUTE; s++) {
++      if (cmd->state.shaders[s] && cmd->state.shaders[s]->writes_images) {
++         cmd->state.shader_wrote_image_stages |= 1u;
++         break;
++      }
++   }
++
+    if (cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant)
+       initiator |= CP_DRAW_INDX_OFFSET_0_GS_ENABLE;
+ 
+@@ -9918,6 +9926,7 @@
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, draw_count);
+    cmd->state.rp.drawcall_count += draw_count - 1;
++   cmd->state.shader_wrote_image_stages |= 1u;
+ 
+    /* The CP applies draw states at the next draw, which is after what the
+     * packets in front of it set. So these three are not to be draw states.
+@@ -10734,6 +10743,8 @@
+    struct tu_cs *cs = in_pass ? &cmd->draw_cs : &cmd->cs;
+    struct u_trace *trace = in_pass ? &cmd->rp_trace : &cmd->trace;
+    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   if (shader->writes_images)
++      cmd->state.shader_wrote_image_stages |= 2u;
+    const bool variable_size = info->local_size[0] != 0;
+    const uint16_t *local_size =
+       variable_size ? info->local_size : shader->variant->local_size;
+@@ -11092,6 +11103,7 @@
+    tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
+ 
+    cmd->state.total_dispatches++;
++   cmd->state.shader_wrote_image_stages |= 2u;
+ }
+ TU_GENX(tu_dispatch_memory);
+ 
+@@ -11469,18 +11481,25 @@
+     * we can't use that to insert the flush. Instead we use the shader source
+     * stage.
+     */
++   uint8_t ubwc_quirk_stages = 0;
++   if (srcStage &
++       (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
++      ubwc_quirk_stages |= 1u;
++   if (srcStage &
++       (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
++      ubwc_quirk_stages |= 2u;
+    if (cmd->device->physical_device->info->props.ubwc_coherency_quirk &&
+-       (srcStage &
+-        (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+-         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))) {
++       (cmd->state.shader_wrote_image_stages & ubwc_quirk_stages)) {
+       cache->flush_bits |= TU_CMD_FLAG_CACHE_CLEAN;
+       cache->pending_flush_bits &= ~TU_CMD_FLAG_CACHE_CLEAN;
++      cmd->state.shader_wrote_image_stages &= ~ubwc_quirk_stages;
+    }
+ 
+    if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
