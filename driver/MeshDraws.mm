@@ -9,12 +9,18 @@
 
 namespace {
 
-constexpr size_t heapsKept = 3;                        // as many command buffers as are on their way at once
+constexpr size_t heapsKept = 12;                       // multi-command-buffer frames can have several mesh passes in flight at once
+
+using Clock = std::chrono::steady_clock;
+struct IdleHeap {
+    adreno::Allocation memory;
+    Clock::time_point since;
+};
 
 os_unfair_lock heapLock = OS_UNFAIR_LOCK_INIT;
 uint64_t heapBytes = 64 << 20;                         // of every heap from now on: some 10000 meshlets of 126 triangles
-std::vector<adreno::Allocation> &heaps() {
-    static auto *kept = new std::vector<adreno::Allocation>;
+std::vector<IdleHeap> &heaps() {
+    static auto *kept = new std::vector<IdleHeap>;
     return *kept;
 }
 
@@ -26,7 +32,7 @@ bool MeshMemory::make(Upkeep &upkeep) {
     os_unfair_lock_lock(&heapLock);
     _bytes = heapBytes;
     if (!heaps().empty()) {
-        _memory = heaps().back();
+        _memory = heaps().back().memory;
         heaps().pop_back();
     }
     os_unfair_lock_unlock(&heapLock);
@@ -40,9 +46,23 @@ MeshMemory::~MeshMemory() {
     if (!_memory.address) return;
     os_unfair_lock_lock(&heapLock);
     const bool keep = _bytes == heapBytes && heaps().size() < heapsKept;
-    if (keep) heaps().push_back(_memory);
+    if (keep) heaps().push_back({_memory, Clock::now()});
     os_unfair_lock_unlock(&heapLock);
-    if (!keep) adreno::free(_device->_gpu, _memory);
+    if (keep) [_device trimLater];
+    else adreno::free(_device->_gpu, _memory);
+}
+
+bool MeshMemory::trim(AdrenoDevice *device, std::chrono::nanoseconds age) {
+    std::vector<IdleHeap> old;
+    bool more;
+    os_unfair_lock_lock(&heapLock);
+    const auto kept = std::ranges::find_if(heaps(), [latest = Clock::now() - age](const IdleHeap &one) { return one.since > latest; });
+    old.assign(heaps().begin(), kept);
+    heaps().erase(heaps().begin(), kept);
+    more = !heaps().empty();
+    os_unfair_lock_unlock(&heapLock);
+    for (const IdleHeap &one : old) adreno::free(device->_gpu, one.memory);
+    return more;
 }
 
 uint64_t MeshMemory::take(uint64_t bytes) {
@@ -56,14 +76,14 @@ NSString *MeshMemory::shortage() {
     const uint64_t used = uint64_t(static_cast<const shader::MeshHeap *>(_heap.contents)->used) * shader::meshUnitBytes;
     if (used <= _bytes) return nil;
     const uint64_t most = std::min(_device->_gpu->limits.workingSetBytes / 8, _device->_gpu->limits.maxBufferBytes);
-    std::vector<adreno::Allocation> small;
+    std::vector<IdleHeap> small;
     os_unfair_lock_lock(&heapLock);
     if (const uint64_t wanted = std::min(std::bit_ceil(used), most); wanted > heapBytes) {
         heapBytes = wanted;
         small.swap(heaps());
     }
     os_unfair_lock_unlock(&heapLock);
-    for (const adreno::Allocation &one : small) adreno::free(_device->_gpu, one);
+    for (const IdleHeap &one : small) adreno::free(_device->_gpu, one.memory);
     return [NSString stringWithFormat:@"object and mesh functions that make %llu MB or more, with memory for %llu MB", used >> 20, _bytes >> 20];
 }
 

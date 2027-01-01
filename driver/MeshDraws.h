@@ -4,6 +4,7 @@
 #pragma once
 #import "Arguments.h"
 
+#include <chrono>
 #include <span>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -51,6 +52,7 @@ public:
     uint64_t start() const { return _memory.address; }
     uint64_t take(uint64_t bytes);                     // for the GPU, or past the end
     NSString *_Nullable shortage();                    // of what was taken so far, by the GPU too once it is done
+    static bool trim(AdrenoDevice *device, std::chrono::nanoseconds age);
 
 private:
     AdrenoDevice *__unsafe_unretained _device;

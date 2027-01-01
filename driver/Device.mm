@@ -7,6 +7,7 @@
 #import "GLDrawable.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
+#import "MeshDraws.h"
 #import "Queue.h"
 #import "ResidencySet.h"
 #import "Sparse.h"
@@ -196,6 +197,7 @@ void startThread(const char *name, std::function<void()> run) {
         _memoryless.erase(_memoryless.begin(), kept);
         more = !_memoryless.empty();
     }
+    more |= MeshMemory::trim(self, age);
     return adreno::trim(_gpu, age) || more;
 }
 
