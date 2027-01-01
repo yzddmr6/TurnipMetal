@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Where the time of Metal work goes, through the public API.
 //
-//   metal-bench [--plain] [submits | encoding | passes | layers | meshes | memory | pipelines]...
+//   metal-bench [--plain] [submits | encoding | passes | queries | layers | meshes | memory | pipelines]...
 //   metal-bench --compare BEFORE.txt AFTER.txt
 //
 // Without a section all of them run. A line has a name, the median, the 5th and 95th percentiles and the number of samples; with
@@ -15,6 +15,7 @@
 // of one and of five equal passes: each of the other four costs a quarter of the difference.
 #import "MetalDevice.h"
 #include "Compare.h"
+#include "VisibilityResults.h"
 #import <IOSurface/IOSurface.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <tuple>
 #include <vector>
 
 extern char **environ;
@@ -464,6 +466,54 @@ void perPass(const std::string &name, const std::vector<Pass> &chain) {
     alone.print(name + ", in a buffer of its own", 1e3, "ms");
 }
 
+void visibilityQueries() {
+    id<MTLRenderPipelineState> state = renderPipeline(function(@"sheet"), function(@"plain"));
+    id<MTLTexture> target = image(16, 16);
+    constexpr NSUInteger count = 128;
+    const std::array<float, 4> color = {1, 1, 1, 1};
+    for (const auto &[label, stride, accumulate] : std::array{
+             std::tuple{"contiguous", NSUInteger(sizeof(uint64_t)), false},
+             std::tuple{"gapped", NSUInteger(2 * sizeof(uint64_t)), false},
+             std::tuple{"accumulate", NSUInteger(sizeof(uint64_t)), true}}) {
+        id<MTLBuffer> results = buffer(count * stride);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        pass.visibilityResultBuffer = results;
+        pass.visibilityResultType = accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+        Samples cpu, gpu;
+        for (int run = 0; run < 25; run++) {
+            @autoreleasepool {
+                auto *words = static_cast<uint64_t *>(results.contents);
+                std::fill_n(words, count * stride / sizeof(uint64_t), uint64_t(7));
+                double start = threadTime();
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                [encoder setRenderPipelineState:state];
+                [encoder setFragmentBytes:color.data() length:sizeof color atIndex:0];
+                [encoder setScissorRect:{0, 0, 1, 1}];
+                for (NSUInteger i = 0; i < count; i++) {
+                    [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * stride];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                [encoder endEncoding];
+                double encoded = threadTime() - start;
+                finish(commands);
+                const auto checked = checkVisibilityResults({words, count * stride / sizeof(uint64_t)}, stride / sizeof(uint64_t), accumulate);
+                if (checked == VisibilityResultCheck::WrongResult) quit(@"wrong visibility result");
+                if (checked == VisibilityResultCheck::WrittenGap) quit(@"a gap in the visibility buffer was written");
+                if (run >= 5) {
+                    cpu.add(encoded);
+                    gpu.add(gpuTime(commands));
+                }
+            }
+        }
+        cpu.print(std::string("128 visibility queries, ") + label + ", encoding", 1e6, "us");
+        gpu.print(std::string("128 visibility queries, ") + label + ", GPU", 1e6, "us");
+    }
+}
+
 void passes() {
     constexpr NSUInteger width = 3392, height = 2400;      // the panel's
     id<MTLFunction> sheet = function(@"sheet"), textured = function(@"textured"), blur = function(@"blur");
@@ -901,13 +951,14 @@ int main(int argc, char **argv) {
             pipelines(uint32_t(strtoul(seed, nullptr, 10)), "another process");
             return 0;
         }
-        if (sections.empty()) sections = {"submits", "encoding", "passes", "layers", "meshes", "memory", "pipelines"};
+        if (sections.empty()) sections = {"submits", "encoding", "passes", "queries", "layers", "meshes", "memory", "pipelines"};
         if (!plain) printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
         for (const std::string &section : sections) {
             clockCheck();
             if (section == "submits") submits();
             else if (section == "encoding") encoding();
             else if (section == "passes") passes();
+            else if (section == "queries") visibilityQueries();
             else if (section == "layers") layers();
             else if (section == "meshes") meshes();
             else if (section == "memory") memory();
