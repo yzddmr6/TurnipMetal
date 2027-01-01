@@ -595,3 +595,46 @@ struct Work { uint launched; };
     [wide waitUntilCompleted];
     expect(wide.status == MTLCommandBufferStatusError && wide.error.localizedDescription.length, @"%lu mesh threads ran together", meshes + 1);
 }
+
+CASE("meshes.many-command-buffers-in-flight") {
+    // More than three command buffers with mesh draws encoded before submission, across two rounds so pooled mesh heaps are reused.
+    id<MTLRenderPipelineState> state = meshPipeline(@R"metal(
+struct V { float4 pos [[position]]; };
+using M = mesh<V, void, 3, 1, topology::triangle>;
+[[mesh]] void m(M out, uint tid [[thread_index_in_threadgroup]]) {
+    if (tid) return;
+    out.set_primitive_count(1);
+    out.set_vertex(0, {float4(-1, -1, 0.5, 1)});
+    out.set_vertex(1, {float4( 3, -1, 0.5, 1)});
+    out.set_vertex(2, {float4(-1,  3, 0.5, 1)});
+    out.set_index(0, 0); out.set_index(1, 1); out.set_index(2, 2);
+}
+fragment float4 f(constant float &v [[buffer(0)]]) { return float4(v, 0, 0, 1); }
+)metal");
+    constexpr NSUInteger count = 6;
+    for (int round = 0; round < 2; round++) {
+        NSMutableArray<id<MTLCommandBuffer>> *pending = [NSMutableArray array];
+        NSMutableArray<id<MTLTexture>> *targets = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count; i++) {
+            id<MTLTexture> color = target(8, 8);
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:passTo(color)];
+            const float value = float(i + 1) / float(count);
+            [encoder setRenderPipelineState:state];
+            [encoder setFragmentBytes:&value length:sizeof value atIndex:0];
+            [encoder drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder endEncoding];
+            [pending addObject:commands];
+            [targets addObject:color];
+        }
+        for (id<MTLCommandBuffer> commands in pending) [commands commit];
+        [pending.lastObject waitUntilCompleted];
+        for (NSUInteger i = 0; i < count; i++) {
+            expect(pending[i].status == MTLCommandBufferStatusCompleted, @"round %d cb %lu failed", round, i);
+            const uint8_t want = uint8_t(lround(double(i + 1) / double(count) * 255.0));
+            const auto pixel = readRgba8(targets[i]);
+            expect(std::abs(int(pixel[0]) - int(want)) <= 1, @"round %d cb %lu red=%u want=%u", round, i, pixel[0], want);
+        }
+    }
+}
