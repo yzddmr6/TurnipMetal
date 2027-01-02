@@ -31,9 +31,10 @@ uint32_t tenBit(uint32_t texel) {
     format::Info info = format::info(_shape.pixelFormat);
     const format::Coded *coded = info.blockBytes ? nullptr : format::coded(_shape.pixelFormat);
     if (coded && coded->second == MTLPixelFormatInvalid) info.blockBytes = coded->texelBytes;
+    if (!info.blockBytes || !info.blockWidth || !info.blockHeight || (_aspects & (_aspects - 1)))
+        return logRefusal(@"CPU access to a texture without a defined layout");
     const NSUInteger rowBytes = (region.size.width + info.blockWidth - 1) / info.blockWidth * info.blockBytes;
     const NSUInteger rows = (region.size.height + info.blockHeight - 1) / info.blockHeight;
-    if (!info.blockBytes || (_aspects & (_aspects - 1))) return logRefusal(@"CPU access to a texture without a defined layout");
     if (!bytesPerRow) bytesPerRow = rowBytes;
     if (_rows) {
         for (NSUInteger y = 0; y < rows; y++) {
