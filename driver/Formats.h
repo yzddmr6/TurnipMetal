@@ -16,6 +16,11 @@ constexpr MTLPixelFormat YCBCR8_420_2P = MTLPixelFormat(500), YCBCR8_422_2P = MT
                          YCBCR8_420_2P_sRGB = MTLPixelFormat(520), YCBCR8_422_2P_sRGB = MTLPixelFormat(522),
                          YCBCR8_444_2P_sRGB = MTLPixelFormat(523),
                          RGB10A8_2P_XR10 = MTLPixelFormat(550), RGB10A8_2P_XR10_sRGB = MTLPixelFormat(551);
+// Deprecated in the macOS 15 SDK headers, still used by Apple1-Apple7 clients.
+constexpr MTLPixelFormat PVRTC_RGB_2BPP = MTLPixelFormat(160), PVRTC_RGB_2BPP_sRGB = MTLPixelFormat(161),
+                         PVRTC_RGB_4BPP = MTLPixelFormat(162), PVRTC_RGB_4BPP_sRGB = MTLPixelFormat(163),
+                         PVRTC_RGBA_2BPP = MTLPixelFormat(164), PVRTC_RGBA_2BPP_sRGB = MTLPixelFormat(165),
+                         PVRTC_RGBA_4BPP = MTLPixelFormat(166), PVRTC_RGBA_4BPP_sRGB = MTLPixelFormat(167);
 
 enum class Values : uint8_t { Float, Unsigned, Signed };
 
@@ -30,6 +35,9 @@ const Info &info(MTLPixelFormat);
 inline bool takesSamples(const Info &format, NSUInteger samples) { return samples < 8 || format.blockBytes <= 8; }
 // 16 bits of more than two components, which this GPU's compute functions do not write, as tu_formats.cc says.
 inline bool isPacked(const Info &format) { return format.format >= VK_FORMAT_R4G4B4A4_UNORM_PACK16 && format.format <= VK_FORMAT_A1R5G5B5_UNORM_PACK16; }
+// PVRTC1 has no hardware decoder on Adreno 830; the driver holds decoded RGBA8 texels instead.
+inline bool isPVRTC(MTLPixelFormat metal) { return metal >= PVRTC_RGB_2BPP && metal <= PVRTC_RGBA_4BPP_sRGB; }
+inline bool pvrtcHasAlpha(MTLPixelFormat metal) { return metal >= PVRTC_RGBA_2BPP && metal <= PVRTC_RGBA_4BPP_sRGB; }
 MTLPixelFormat twin(MTLPixelFormat);                   // the same texels with the other transfer function, linear or sRGB; or itself
 
 // How a surface holds a format whose texels are codes, see shader::TextureCodes, or none for one that holds colours.

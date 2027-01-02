@@ -201,3 +201,126 @@ CASE("compressed.levels-below-a-block") {
         expect(!memcmp(contents<char>(out) + level * 128, &blocks[level * 8], rows * rows * 8), @"level %lu came back changed", level);
     }
 }
+
+CASE("compressed.pvrtc") {
+    if (![device supportsFamily:MTLGPUFamilyApple1]) refused(@"not of the family Apple1");
+    constexpr MTLPixelFormat pvrtcRGB2 = MTLPixelFormat(160), pvrtcRGB2sRGB = MTLPixelFormat(161), pvrtcRGB4 = MTLPixelFormat(162),
+                             pvrtcRGB4sRGB = MTLPixelFormat(163), pvrtcRGBA2 = MTLPixelFormat(164), pvrtcRGBA2sRGB = MTLPixelFormat(165),
+                             pvrtcRGBA4 = MTLPixelFormat(166), pvrtcRGBA4sRGB = MTLPixelFormat(167);
+    struct PvrtcFormat {
+        MTLPixelFormat metal, viewTwin;
+        const char *name;
+        bool is2bpp, hasAlpha, srgb;
+    };
+    const PvrtcFormat formats[] = {
+        {pvrtcRGB2, pvrtcRGB2sRGB, "PVRTC RGB 2bpp", true, false, false},
+        {pvrtcRGB2sRGB, pvrtcRGB2, "PVRTC RGB 2bpp sRGB", true, false, true},
+        {pvrtcRGB4, pvrtcRGB4sRGB, "PVRTC RGB 4bpp", false, false, false},
+        {pvrtcRGB4sRGB, pvrtcRGB4, "PVRTC RGB 4bpp sRGB", false, false, true},
+        {pvrtcRGBA2, pvrtcRGBA2sRGB, "PVRTC RGBA 2bpp", true, true, false},
+        {pvrtcRGBA2sRGB, pvrtcRGBA2, "PVRTC RGBA 2bpp sRGB", true, true, true},
+        {pvrtcRGBA4, pvrtcRGBA4sRGB, "PVRTC RGBA 4bpp", false, true, false},
+        {pvrtcRGBA4sRGB, pvrtcRGBA4, "PVRTC RGBA 4bpp sRGB", false, true, true},
+    };
+    std::mt19937 random(19);
+    auto checkTexture = [&](const char *label, id<MTLTexture> image, const std::vector<expect::Texel> &want) {
+        const Color *seen = contents<Color>(readAll(image));
+        for (size_t i = 0; i < want.size(); i++) {
+            Color expected = {float(want[i][0]), float(want[i][1]), float(want[i][2]), float(want[i][3])};
+            if (near(seen[i], expected, 0.002f)) continue;
+            size_t x = i % image.width, y = i / image.width;
+            mismatch(@"%s at (%zu, %zu): %@, not %@", label, x, y, text(seen[i]), text(expected));
+            break;
+        }
+    };
+    for (const PvrtcFormat &tested : formats) {
+        const NSUInteger width = tested.is2bpp ? 32 : 16, height = 16;
+        const size_t blockBytes = (width / (tested.is2bpp ? 8 : 4)) * (height / 4) * 8;
+        std::vector<uint8_t> data(blockBytes);
+        for (uint8_t &byte : data) byte = uint8_t(random());
+        const auto want = expect::decodePVRTC(data.data(), uint32_t(width), uint32_t(height), tested.is2bpp, tested.hasAlpha, tested.srgb);
+
+        MTLTextureDescriptor *desc = textureDescriptor(tested.metal, width, height, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
+        id<MTLTexture> fromCpu = texture(desc);
+        [fromCpu replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:data.data() bytesPerRow:0];
+        checkTexture(tested.name, fromCpu, want);
+
+        id<MTLTexture> fromGpu = texture(desc);
+        id<MTLBuffer> source = buffer(data);
+        blit(^(id<MTLBlitCommandEncoder> encoder) {
+            [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:0 sourceBytesPerImage:0 sourceSize:MTLSizeMake(width, height, 1)
+                          toTexture:fromGpu destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        });
+        checkTexture(tested.name, fromGpu, want);
+
+        id<MTLTexture> copied = texture(desc);
+        blit(^(id<MTLBlitCommandEncoder> encoder) { [encoder copyFromTexture:fromGpu toTexture:copied]; });
+        checkTexture(tested.name, copied, want);
+
+        // Linear <-> sRGB pixel format view reinterprets the same decoded RGBA8 texels.
+        id<MTLTexture> twinView = [fromGpu newTextureViewWithPixelFormat:tested.viewTwin];
+        expect(twinView != nil, @"%s: twin view refused", tested.name);
+        if (twinView) {
+            const auto wantTwin = expect::decodePVRTC(data.data(), uint32_t(width), uint32_t(height), tested.is2bpp, tested.hasAlpha, !tested.srgb);
+            checkTexture(tested.name, twinView, wantTwin);
+        }
+    }
+
+    // Rectangular block grids (4x2 blocks) exercise the non-square Morton layout on both CPU and GPU paths.
+    for (const PvrtcFormat &tested : {formats[4], formats[6]}) {
+        const NSUInteger width = tested.is2bpp ? 32 : 16, height = 8;
+        const size_t blockBytes = (width / (tested.is2bpp ? 8 : 4)) * (height / 4) * 8;
+        std::vector<uint8_t> data(blockBytes);
+        for (uint8_t &byte : data) byte = uint8_t(random());
+        const auto want = expect::decodePVRTC(data.data(), uint32_t(width), uint32_t(height), tested.is2bpp, tested.hasAlpha, tested.srgb);
+        MTLTextureDescriptor *desc = textureDescriptor(tested.metal, width, height, MTLTextureUsageShaderRead);
+        id<MTLTexture> fromCpu = texture(desc);
+        [fromCpu replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:data.data() bytesPerRow:0];
+        checkTexture("PVRTC rect cpu", fromCpu, want);
+        id<MTLTexture> fromGpu = texture(desc);
+        id<MTLBuffer> source = buffer(data);
+        blit(^(id<MTLBlitCommandEncoder> encoder) {
+            [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:0 sourceBytesPerImage:0 sourceSize:MTLSizeMake(width, height, 1)
+                          toTexture:fromGpu destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        });
+        checkTexture("PVRTC rect gpu", fromGpu, want);
+    }
+
+    // Mipmap chain down to 1x1, where levels smaller than two blocks still take 32 bytes.
+    MTLTextureDescriptor *mipped = textureDescriptor(pvrtcRGBA4, 16, 16, MTLTextureUsageShaderRead);
+    mipped.mipmapLevelCount = 5;
+    id<MTLTexture> mipImage = texture(mipped);
+    for (NSUInteger level = 0; level < 5; level++) {
+        NSUInteger side = 16u >> level;
+        size_t bx = MAX(side / 4, 2u), by = MAX(side / 4, 2u);
+        std::vector<uint8_t> data(bx * by * 8);
+        for (uint8_t &byte : data) byte = uint8_t(random());
+        if (level == 1) {
+            [mipImage replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:level withBytes:data.data() bytesPerRow:0];
+        } else {
+            id<MTLBuffer> source = buffer(data);
+            blit(^(id<MTLBlitCommandEncoder> encoder) {
+                [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:0 sourceBytesPerImage:0 sourceSize:MTLSizeMake(side, side, 1)
+                              toTexture:mipImage destinationSlice:0 destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];
+            });
+        }
+        id<MTLTexture> levelView = [mipImage newTextureViewWithPixelFormat:pvrtcRGBA4
+                                                               textureType:MTLTextureType2D
+                                                                    levels:NSMakeRange(level, 1)
+                                                                    slices:NSMakeRange(0, 1)];
+        expect(levelView != nil, @"PVRTC mip level %lu view refused", level);
+        if (levelView) checkTexture("PVRTC mip", levelView, expect::decodePVRTC(data.data(), uint32_t(side), uint32_t(side), false, true, false));
+    }
+
+    // Render pass with a PVRTC color attachment must be refused.
+    id<MTLCommandBuffer> badPass = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = mipImage;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[badPass renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [badPass commit];
+    [badPass waitUntilCompleted];
+    expect(badPass.status == MTLCommandBufferStatusError && badPass.error.localizedDescription.length,
+           @"PVRTC color attachment in render pass was accepted");
+}

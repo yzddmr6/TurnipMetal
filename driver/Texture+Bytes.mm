@@ -2,6 +2,7 @@
 // The CPU's access to texels.
 #import "Buffer.h"
 #import "Texture.h"
+#include "Pvrtc.h"
 
 #include <vector>
 
@@ -29,6 +30,25 @@ uint32_t tenBit(uint32_t texel) {
               slice:(NSUInteger)slice
           toTexture:(bool)toTexture {
     format::Info info = format::info(_shape.pixelFormat);
+    if (format::isPVRTC(_shape.pixelFormat)) {
+        if (!toTexture) return logRefusal(@"CPU read from a PVRTC texture");
+        const MTLSize levelSize = _shape.sizeOfLevel(level);
+        if (level >= _shape.levels || slice >= _shape.slices() || region.origin.x || region.origin.y || region.origin.z ||
+            region.size.width != levelSize.width || region.size.height != levelSize.height || region.size.depth != 1)
+            return logRefusal(@"partial upload to a PVRTC texture");
+        std::vector<uint32_t> rgba(region.size.width * region.size.height);
+        pvrtc::decode(reinterpret_cast<const uint8_t *>(bytes), uint32_t(region.size.width), uint32_t(region.size.height), info.blockWidth == 8,
+                      format::pvrtcHasAlpha(_shape.pixelFormat), rgba.data());
+        [self move:reinterpret_cast<char *>(rgba.data())
+                       as:format::info(MTLPixelFormatRGBA8Unorm)
+              bytesPerRow:region.size.width * sizeof(uint32_t)
+            bytesPerImage:rgba.size() * sizeof(uint32_t)
+                   region:region
+                    level:level
+                    slice:slice
+                toTexture:true];
+        return;
+    }
     const format::Coded *coded = info.blockBytes ? nullptr : format::coded(_shape.pixelFormat);
     if (coded && coded->second == MTLPixelFormatInvalid) info.blockBytes = coded->texelBytes;
     const NSUInteger rowBytes = (region.size.width + info.blockWidth - 1) / info.blockWidth * info.blockBytes;

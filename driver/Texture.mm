@@ -6,6 +6,7 @@
 #include "../SurfacePixels.h"
 
 #include <algorithm>
+#include <bit>
 #include <os/lock.h>
 #include <vector>
 
@@ -201,7 +202,11 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
 
 // LAYOUT places an image over memory that has a layout already.
 - (bool)createImage:(const VkSubresourceLayout *)layout {
+    const bool pvrtc = format::isPVRTC(_shape.pixelFormat);
     _features = format::features(_device->_gpu->physical, _format);
+    if (pvrtc)
+        _features &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+                       VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
     if (!(_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
         logRefusal([NSString stringWithFormat:@"texture of pixel format %lu", _shape.pixelFormat]);
         return false;
@@ -214,6 +219,15 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
         logRefusal([NSString stringWithFormat:@"a sparse texture of type %lu and pixel format %lu", _shape.type, _shape.pixelFormat]);
         return false;
     }
+    if (pvrtc) {
+        const bool validType = _shape.type == MTLTextureType2D || _shape.type == MTLTextureType2DArray || _shape.isCube();
+        if (!validType || _shape.samples != 1 || self.storageMode == MTLStorageModeMemoryless || !std::has_single_bit(_shape.width) ||
+            !std::has_single_bit(_shape.height)) {
+            logRefusal([NSString stringWithFormat:@"PVRTC texture of type %lu, %lux%lu, %lu samples", _shape.type, _shape.width, _shape.height,
+                                                  _shape.samples]);
+            return false;
+        }
+    }
     const VkImageDrmFormatModifierExplicitCreateInfoEXT placed = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifier = _compressed ? compressedModifier : linearModifier,
@@ -221,7 +235,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
         .pPlaneLayouts = layout,
     };
     // An image for views of any format keeps its channels in another order than the display reads.
-    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed;
+    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed && !pvrtc;
     std::vector<VkFormat> views = anyView ? format::views(_format) : std::vector{_format};
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
     if (!anyView && twin != _shape.pixelFormat && !_tenBit) views.push_back(format::info(twin).format);
@@ -239,7 +253,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     VkImageUsageFlags usage = self.imageUsage;
     // The memory of a copy is out of the CPU's reach, which has the rows themselves.
     _hostTransfer = !layout && !_copied && self.storageMode != MTLStorageModePrivate && self.storageMode != MTLStorageModeMemoryless &&
-                    !_shape.tileBytes && !(_shape.usage & MTLTextureUsageRenderTarget) && _shape.samples == 1 &&
+                    !_shape.tileBytes && (pvrtc || !(_shape.usage & MTLTextureUsageRenderTarget)) && _shape.samples == 1 &&
                     (_features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
@@ -426,8 +440,8 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     const bool secondFits = drawnApart ? second.bytesPerRow >= secondRowBytes &&
                                              bytesBehind(second.offset, ref) >= second.bytesPerRow * (shape.height - 1) + secondRowBytes
                                        : !drawn || layoutOf(*coded) != adreno::CodedRows::Layout::Planes;
-    if (format == VK_FORMAT_UNDEFINED || !texelBytes || !flat || shape.levels != 1 || shape.samples != 1 || !fits || !secondFits ||
-        (drawn && (info.format == VK_FORMAT_UNDEFINED || compressed))) {
+    if (format == VK_FORMAT_UNDEFINED || format::isPVRTC(shape.pixelFormat) || !texelBytes || !flat || shape.levels != 1 || shape.samples != 1 ||
+        !fits || !secondFits || (drawn && (info.format == VK_FORMAT_UNDEFINED || compressed))) {
         const uint32_t code = CFSwapInt32HostToBig(IOSurfaceGetPixelFormat(ref));
         logRefusal([NSString stringWithFormat:@"texture over a surface: pixel format %lu, type %lu, usage %#lx, %lux%lu on plane %lu of %zu of "
                                               @"'%.4s', %zux%zu, %s, %llu bytes per row, %lu in all", shape.pixelFormat, shape.type, shape.usage,
@@ -672,6 +686,9 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
         _codes->srgb = coded->srgb;
     }
     _features = format::features(_device->_gpu->physical, _format);
+    if (format::isPVRTC(_shape.pixelFormat))
+        _features &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+                       VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
     if (_features && (!_compressed || isOwnFormat(_format, _memory->_surface)) && [self describe]) return self;
     logRefusal([NSString stringWithFormat:@"pixel format %lu as a view of %lu", shape.pixelFormat, parent->_shape.pixelFormat]);
     return nil;
@@ -684,7 +701,10 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
                                swizzle:(MTLTextureSwizzleChannels)swizzle
                                 minLOD:(float)minLOD __attribute__((objc_direct)) {
     const bool isTexels = _shape.type == MTLTextureTypeTextureBuffer;
-    const bool fits = isTexels ? type == _shape.type && format::info(pixelFormat).blockBytes == _texelBytes && isPlain(swizzle) : _image != VK_NULL_HANDLE;
+    const bool pvrtcMatch = (!format::isPVRTC(_shape.pixelFormat) && !format::isPVRTC(pixelFormat)) ||
+                            pixelFormat == _shape.pixelFormat || pixelFormat == format::twin(_shape.pixelFormat);
+    const bool fits = pvrtcMatch &&
+                      (isTexels ? type == _shape.type && format::info(pixelFormat).blockBytes == _texelBytes && isPlain(swizzle) : _image != VK_NULL_HANDLE);
     if (!fits || !levels.length || !slices.length || NSMaxRange(levels) > _shape.levels || NSMaxRange(slices) > _shape.slices()) {
         logRefusal([NSString stringWithFormat:@"a view of type %lu and pixel format %lu of a texture of type %lu and pixel format %lu", type, pixelFormat,
                                               _shape.type, _shape.pixelFormat]);

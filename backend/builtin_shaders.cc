@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Runs at build time. Prints the header of Turnip's turnip-builtin-shaders option: its builtin shaders and, for steps.cc and acceleration.cc,
 // the backend's own.
+#include <array>
 #include <cstdio>
 #include <iterator>
 #include <vector>
@@ -270,6 +271,163 @@ static_assert(sizeof(VkAccelerationStructureInstanceKHR) == 64 && offsetof(VkAcc
 void makeMeshRoom(const Rows &rows) { shader::makeMeshRoom(rows.b, rows.record); }
 void makeMeshletDraws(const Rows &rows) { shader::makeMeshletDraw(rows.b, rows.record, nir_channel(rows.b, nir_load_workgroup_id(rows.b), 0)); }
 
+void decodePVRTC(const Rows &rows) {
+    using adreno::PvrtcRows;
+    nir_builder *b = rows.b;
+    nir_def *x = nir_channel(b, rows.at, 0), *y = nir_channel(b, rows.at, 1);
+    nir_def *width = rows.word(offsetof(PvrtcRows, width)), *height = rows.word(offsetof(PvrtcRows, height));
+    nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)));
+
+    nir_def *source = rows.address(offsetof(PvrtcRows, source)), *destination = rows.address(offsetof(PvrtcRows, destination));
+    nir_def *blocksX = rows.word(offsetof(PvrtcRows, blocksX)), *blocksY = rows.word(offsetof(PvrtcRows, blocksY));
+    nir_def *flags = rows.word(offsetof(PvrtcRows, flags));
+    nir_def *is2bpp = nir_ine_imm(b, nir_iand_imm(b, flags, 1), 0);
+    nir_def *hasAlpha = nir_ine_imm(b, nir_iand_imm(b, flags, 2), 0);
+
+    nir_def *minDim = nir_umin(b, blocksX, blocksY), *minMask = nir_iadd_imm(b, minDim, -1);
+    nir_def *xLess = nir_ult(b, blocksX, blocksY);
+    nir_def *bxMask = nir_iadd_imm(b, blocksX, -1), *byMask = nir_iadd_imm(b, blocksY, -1);
+    nir_def *bw = nir_bcsel(b, is2bpp, nir_imm_int(b, 8), nir_imm_int(b, 4));
+    nir_def *shiftX = nir_bcsel(b, is2bpp, nir_imm_int(b, 3), nir_imm_int(b, 2));
+    nir_def *gridW = nir_ishl(b, blocksX, shiftX), *gridH = nir_ishl_imm(b, blocksY, 2);
+
+    const auto spread = [&](nir_def *v) {
+        v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ffu);
+        v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0fu);
+        v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333u);
+        return nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555u);
+    };
+    const auto loadBlock = [&](nir_def *bx, nir_def *by) {
+        nir_def *ix = nir_iand(b, bx, minMask), *iy = nir_iand(b, by, minMask);
+        nir_def *interleaved = nir_ior(b, spread(iy), nir_ishl_imm(b, spread(ix), 1));
+        nir_def *maxCoord = nir_bcsel(b, xLess, by, bx);
+        nir_def *upper = nir_imul(b, nir_iand(b, maxCoord, nir_inot(b, minMask)), minDim);
+        nir_def *idx = nir_ior(b, interleaved, upper);
+        nir_def *addr = nir_iadd(b, source, nir_umul_2x32_64(b, idx, nir_imm_int(b, 8)));
+        return nir_load_global(b, 2, 32, addr, .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+    };
+    const auto unpackColorA = [&](nir_def *c) {
+        nir_def *opaque = nir_ine_imm(b, nir_iand_imm(b, c, 0x8000u), 0);
+        nir_def *b4 = nir_iand_imm(b, nir_ushr_imm(b, c, 1), 0xfu);
+        nir_def *r4 = nir_iand_imm(b, nir_ushr_imm(b, c, 8), 0xfu);
+        nir_def *g4 = nir_iand_imm(b, nir_ushr_imm(b, c, 4), 0xfu);
+        nir_def *b3 = nir_iand_imm(b, nir_ushr_imm(b, c, 1), 0x7u);
+        nir_def *r = nir_bcsel(b, opaque, nir_iand_imm(b, nir_ushr_imm(b, c, 10), 0x1fu), nir_ior(b, nir_ishl_imm(b, r4, 1), nir_ushr_imm(b, r4, 3)));
+        nir_def *g = nir_bcsel(b, opaque, nir_iand_imm(b, nir_ushr_imm(b, c, 5), 0x1fu), nir_ior(b, nir_ishl_imm(b, g4, 1), nir_ushr_imm(b, g4, 3)));
+        nir_def *bl = nir_bcsel(b, opaque, nir_ior(b, nir_ishl_imm(b, b4, 1), nir_ushr_imm(b, b4, 3)),
+                                nir_ior(b, nir_ishl_imm(b, b3, 2), nir_ushr_imm(b, b3, 1)));
+        nir_def *a = nir_bcsel(b, opaque, nir_imm_int(b, 0xfu), nir_iand_imm(b, nir_ushr_imm(b, c, 11), 0xeu));
+        return std::array<nir_def *, 4>{r, g, bl, a};
+    };
+    const auto unpackColorB = [&](nir_def *c) {
+        nir_def *opaque = nir_ine_imm(b, nir_iand_imm(b, c, 0x80000000u), 0);
+        nir_def *r4 = nir_iand_imm(b, nir_ushr_imm(b, c, 24), 0xfu);
+        nir_def *g4 = nir_iand_imm(b, nir_ushr_imm(b, c, 20), 0xfu);
+        nir_def *b4 = nir_iand_imm(b, nir_ushr_imm(b, c, 16), 0xfu);
+        nir_def *r = nir_bcsel(b, opaque, nir_iand_imm(b, nir_ushr_imm(b, c, 26), 0x1fu), nir_ior(b, nir_ishl_imm(b, r4, 1), nir_ushr_imm(b, r4, 3)));
+        nir_def *g = nir_bcsel(b, opaque, nir_iand_imm(b, nir_ushr_imm(b, c, 21), 0x1fu), nir_ior(b, nir_ishl_imm(b, g4, 1), nir_ushr_imm(b, g4, 3)));
+        nir_def *bl = nir_bcsel(b, opaque, nir_iand_imm(b, nir_ushr_imm(b, c, 16), 0x1fu), nir_ior(b, nir_ishl_imm(b, b4, 1), nir_ushr_imm(b, b4, 3)));
+        nir_def *a = nir_bcsel(b, opaque, nir_imm_int(b, 0xfu), nir_iand_imm(b, nir_ushr_imm(b, c, 27), 0xeu));
+        return std::array<nir_def *, 4>{r, g, bl, a};
+    };
+
+    nir_def *sx = nir_isub(b, nir_iadd(b, x, gridW), nir_ushr_imm(b, bw, 1));
+    nir_def *sy = nir_iadd_imm(b, nir_iadd(b, y, gridH), -2);
+    nir_def *px = nir_iand(b, nir_ushr(b, sx, shiftX), bxMask), *qx = nir_iand(b, nir_iadd_imm(b, px, 1), bxMask);
+    nir_def *py = nir_iand(b, nir_ushr_imm(b, sy, 2), byMask), *qy = nir_iand(b, nir_iadd_imm(b, py, 1), byMask);
+    nir_def *u = nir_iand(b, sx, nir_iadd_imm(b, bw, -1)), *v = nir_iand_imm(b, sy, 3);
+    nir_def *bwU = nir_isub(b, bw, u), *fourV = nir_isub(b, nir_imm_int(b, 4), v);
+    nir_def *w00 = nir_imul(b, bwU, fourV), *w10 = nir_imul(b, u, fourV), *w01 = nir_imul(b, bwU, v), *w11 = nir_imul(b, u, v);
+
+    nir_def *cp = nir_channel(b, loadBlock(px, py), 1), *cq = nir_channel(b, loadBlock(qx, py), 1);
+    nir_def *cr = nir_channel(b, loadBlock(px, qy), 1), *cs = nir_channel(b, loadBlock(qx, qy), 1);
+    const auto upscale = [&](auto unpack) {
+        const auto p = unpack(cp), q = unpack(cq), r = unpack(cr), s = unpack(cs);
+        std::array<nir_def *, 4> out;
+        for (int c = 0; c < 4; c++) {
+            nir_def *sum = nir_iadd(b, nir_iadd(b, nir_imul(b, p[c], w00), nir_imul(b, q[c], w10)),
+                                    nir_iadd(b, nir_imul(b, r[c], w01), nir_imul(b, s[c], w11)));
+            sum = nir_bcsel(b, is2bpp, nir_ushr_imm(b, sum, 1), sum);
+            out[c] = c < 3 ? nir_iadd(b, nir_ushr_imm(b, sum, 1), nir_ushr_imm(b, sum, 6))
+                           : nir_iadd(b, sum, nir_ushr_imm(b, sum, 4));
+        }
+        return out;
+    };
+    const auto colA = upscale(unpackColorA), colB = upscale(unpackColorB);
+
+    const auto weight4 = [&](nir_def *code) {
+        return nir_bcsel(b, nir_ieq_imm(b, code, 0), nir_imm_int(b, 0),
+                         nir_bcsel(b, nir_ieq_imm(b, code, 1), nir_imm_int(b, 3),
+                                   nir_bcsel(b, nir_ieq_imm(b, code, 2), nir_imm_int(b, 5), nir_imm_int(b, 8))));
+    };
+    const auto direct2bppFrom = [&](nir_def *mod, nir_def *col, nir_def *lx, nir_def *ly) {
+        nir_def *w0 = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, mod, nir_iadd(b, nir_ishl_imm(b, ly, 3), lx)), 1), 0),
+                                nir_imm_int(b, 8), nir_imm_int(b, 0));
+        nir_def *bit = nir_iadd(b, nir_ishl_imm(b, ly, 3), nir_iand_imm(b, lx, ~1u));
+        nir_def *w2 = weight4(nir_iand_imm(b, nir_ushr(b, mod, bit), 3));
+        nir_def *at00 = nir_iand(b, nir_ieq_imm(b, lx, 0), nir_ieq_imm(b, ly, 0));
+        nir_def *wAt00 = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, mod, 2), 0), nir_imm_int(b, 8), nir_imm_int(b, 0));
+        nir_def *at42 = nir_iand(b, nir_iand(b, nir_ieq_imm(b, lx, 4), nir_ieq_imm(b, ly, 2)), nir_ine_imm(b, nir_iand_imm(b, mod, 1), 0));
+        nir_def *wAt42 = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, mod, 1u << 21), 0), nir_imm_int(b, 8), nir_imm_int(b, 0));
+        nir_def *w1 = nir_bcsel(b, at00, wAt00, nir_bcsel(b, at42, wAt42, w2));
+        return nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, col, 1), 0), w1, w0);
+    };
+    const auto direct2bpp = [&](nir_def *nx, nir_def *ny) {
+        nir_def *wx = nir_iand(b, nx, nir_iadd_imm(b, gridW, -1)), *wy = nir_iand(b, ny, nir_iadd_imm(b, gridH, -1));
+        nir_def *nb = loadBlock(nir_ushr_imm(b, wx, 3), nir_ushr_imm(b, wy, 2));
+        return direct2bppFrom(nir_channel(b, nb, 0), nir_channel(b, nb, 1), nir_iand_imm(b, wx, 7), nir_iand_imm(b, wy, 3));
+    };
+
+    nir_def *own = loadBlock(nir_ushr(b, x, shiftX), nir_ushr_imm(b, y, 2));
+    nir_def *ownMod = nir_channel(b, own, 0), *ownCol = nir_channel(b, own, 1);
+
+    nir_def *noPunch = nir_imm_false(b);
+    nir_push_if(b, is2bpp);
+    nir_def *lx2 = nir_iand_imm(b, x, 7), *ly2 = nir_iand_imm(b, y, 3);
+    nir_def *needsInterp = nir_iand(b, nir_ine_imm(b, nir_iand_imm(b, ownCol, 1), 0), nir_ine_imm(b, nir_iand_imm(b, nir_ixor(b, lx2, ly2), 1), 0));
+    nir_push_if(b, needsInterp);
+    nir_def *xm = nir_iadd_imm(b, nir_iadd(b, x, gridW), -1), *xp = nir_iadd_imm(b, x, 1);
+    nir_def *ym = nir_iadd_imm(b, nir_iadd(b, y, gridH), -1), *yp = nir_iadd_imm(b, y, 1);
+    nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, ownMod, 1), 0));
+    nir_def *wHV = nir_ushr_imm(
+        b, nir_iadd_imm(b, nir_iadd(b, nir_iadd(b, direct2bpp(xm, y), direct2bpp(xp, y)), nir_iadd(b, direct2bpp(x, ym), direct2bpp(x, yp))), 2), 2);
+    nir_push_else(b, nullptr);
+    nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, ownMod, 1u << 20), 0));
+    nir_def *wH = nir_ushr_imm(b, nir_iadd_imm(b, nir_iadd(b, direct2bpp(xm, y), direct2bpp(xp, y)), 1), 1);
+    nir_push_else(b, nullptr);
+    nir_def *wV = nir_ushr_imm(b, nir_iadd_imm(b, nir_iadd(b, direct2bpp(x, ym), direct2bpp(x, yp)), 1), 1);
+    nir_pop_if(b, nullptr);
+    nir_def *wDir = nir_if_phi(b, wH, wV);
+    nir_pop_if(b, nullptr);
+    nir_def *wInterp = nir_if_phi(b, wHV, wDir);
+    nir_push_else(b, nullptr);
+    nir_def *wDirect = direct2bppFrom(ownMod, ownCol, lx2, ly2);
+    nir_pop_if(b, nullptr);
+    nir_def *w2bpp = nir_if_phi(b, wInterp, wDirect);
+    nir_push_else(b, nullptr);
+    nir_def *lx4 = nir_iand_imm(b, x, 3), *ly4 = nir_iand_imm(b, y, 3);
+    nir_def *code4 = nir_iand_imm(b, nir_ushr(b, ownMod, nir_ishl_imm(b, nir_iadd(b, nir_ishl_imm(b, ly4, 2), lx4), 1)), 3);
+    nir_def *punchMode = nir_ine_imm(b, nir_iand_imm(b, ownCol, 1), 0);
+    nir_def *wPunch = nir_bcsel(b, nir_ieq_imm(b, code4, 0), nir_imm_int(b, 0),
+                                nir_bcsel(b, nir_ieq_imm(b, code4, 3), nir_imm_int(b, 8), nir_imm_int(b, 4)));
+    nir_def *w4bpp = nir_bcsel(b, punchMode, wPunch, weight4(code4));
+    nir_def *pt4 = nir_iand(b, punchMode, nir_ieq_imm(b, code4, 2));
+    nir_pop_if(b, nullptr);
+
+    nir_def *weight = nir_if_phi(b, w2bpp, w4bpp);
+    nir_def *punchthrough = nir_if_phi(b, noPunch, pt4);
+    nir_def *invW = nir_isub(b, nir_imm_int(b, 8), weight);
+    nir_def *out[4];
+    for (int c = 0; c < 4; c++)
+        out[c] = nir_ushr_imm(b, nir_iadd(b, nir_imul(b, colA[c], invW), nir_imul(b, colB[c], weight)), 3);
+    out[3] = nir_bcsel(b, hasAlpha, nir_bcsel(b, punchthrough, nir_imm_int(b, 0), out[3]), nir_imm_int(b, 255));
+    nir_def *packed = nir_ior(b, nir_ior(b, out[0], nir_ishl_imm(b, out[1], 8)),
+                              nir_ior(b, nir_ishl_imm(b, out[2], 16), nir_ishl_imm(b, out[3], 24)));
+    nir_def *outAddr = nir_iadd(b, destination, nir_umul_2x32_64(b, nir_iadd(b, nir_imul(b, y, width), x), nir_imm_int(b, 4)));
+    nir_store_global(b, packed, outAddr, .align_mul = 4);
+    nir_pop_if(b, nullptr);
+}
+
 nir_shader *step(const nir_shader_compiler_options *options, void (*work)(const Rows &)) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "step");
     b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = adreno::stepThreads;
@@ -383,7 +541,8 @@ int main() {
         printf("{tu_builtin_shader_%u, %zu},\n", i, sizes[i]);
     printf("};\n");
 
-    void (*const steps[])(const Rows &) = {decode, encode, copy, nanoseconds, pickSample, writeDispatch, instances, makeMeshRoom, makeMeshletDraws};
+    void (*const steps[])(const Rows &) = {decode, encode, copy, nanoseconds, pickSample, writeDispatch, instances, makeMeshRoom, makeMeshletDraws,
+                                           decodePVRTC};
     static_assert(std::size(steps) == size_t(adreno::Step::Count));
     size_t bytes[std::size(steps)];
     for (unsigned i = 0; i < std::size(steps); i++)

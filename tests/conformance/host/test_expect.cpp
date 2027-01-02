@@ -148,6 +148,16 @@ static void testBlocks() {
     CHECK(near(block[0][0], (0x88 + 2) / 255.) && block[2][0] == 1 && near(block[0][1], 2 / 255.) && block[0][2] == 1);
     const uint8_t eac[] = {100, 0x20, 0, 0, 0, 0, 0, 0};
     CHECK(near(decodeEAC(eac, false)[0], (100 - 2 * 3) / 255.) && near(decodeEAC(eac, true)[0], (804 - 2 * 8 * 3) / 2047.));
+    // PVRTC1 4bpp solid block: Color A opaque red (31,0,0), Color B opaque cyan (0,31,31), modulation weights 0, 3, 5, 8.
+    uint8_t pvrtc[32] = {};
+    for (int i = 0; i < 4; i++) {
+        pvrtc[i * 8 + 0] = 0xe4;                          // codes 0, 1, 2, 3 across first four pixels
+        pvrtc[i * 8 + 4] = 0x00, pvrtc[i * 8 + 5] = 0xfc; // Color A opaque red (0xfc00)
+        pvrtc[i * 8 + 6] = 0xff, pvrtc[i * 8 + 7] = 0x83; // Color B opaque cyan (0x83ff)
+    }
+    auto decodedPvrtc = decodePVRTC(pvrtc, 8, 8, false, true);
+    CHECK(near(decodedPvrtc[0][0], 1) && near(decodedPvrtc[0][1], 0) && near(decodedPvrtc[1][0], ((255 * 5) >> 3) / 255.));
+    CHECK(near(decodedPvrtc[3][0], 0) && near(decodedPvrtc[3][1], 1) && near(decodedPvrtc[3][2], 1) && decodedPvrtc[3][3] == 1);
 }
 
 static void testArithmetic() {

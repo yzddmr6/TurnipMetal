@@ -15,6 +15,7 @@ enum class Step : uint8_t {
     Instances,                                         // of an acceleration structure, InstanceRows, a thread for each
     MakeMeshRoom,                                      // of shader::MeshRoom, a whole threadgroup
     MakeMeshletDraws,                                  // of shader::MeshDraw, a whole threadgroup for each draw
+    DecodePVRTC,                                       // of PvrtcRows, a thread per output texel
     Count
 };
 
@@ -64,6 +65,13 @@ struct InstanceRows {
     uint32_t first;                                    // instance that a thread does
     uint32_t userWord;                                 // of a descriptor, the one with its user ID; zero when it has none
     uint32_t rowMajor;                                 // matrices are three rows of four, and not four columns of three
+};
+// A PVRTC1 mip slice in Morton block order, decoded into tight RGBA8 texels.
+struct PvrtcRows {
+    uint64_t source, destination;
+    uint32_t width, height;
+    uint32_t blocksX, blocksY;
+    uint32_t flags;                                    // bit 0: 2bpp, bit 1: hasAlpha
 };
 
 constexpr uint32_t stepThreads = 8;                    // in a row and in a column of a threadgroup

@@ -301,7 +301,9 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     }
     for (unsigned i = 0; i < 8 && !problem; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
-        if (!colorCode(color)) problem = @"BGR10_XR cannot be blended with these factors";
+        if (format::isPVRTC(color.pixelFormat))
+            problem = [NSString stringWithFormat:@"pixel format %lu cannot be a color attachment", color.pixelFormat];
+        else if (!colorCode(color)) problem = @"BGR10_XR cannot be blended with these factors";
         else if (!format::takesSamples(format::info(color.pixelFormat), descriptor.rasterSampleCount))
             problem = [NSString stringWithFormat:@"pixel format %lu does not take %lu samples", color.pixelFormat, descriptor.rasterSampleCount];
     }
@@ -380,7 +382,9 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
         const NSUInteger samples = std::max<NSUInteger>(descriptor.rasterSampleCount, 1);
         for (unsigned i = 0; i < 8 && !problem; i++) {
             const MTLPixelFormat color = descriptor.colorAttachments[i].pixelFormat;
-            if (!format::takesSamples(format::info(color), samples))
+            if (format::isPVRTC(color))
+                problem = [NSString stringWithFormat:@"pixel format %lu cannot be a color attachment", color];
+            else if (!format::takesSamples(format::info(color), samples))
                 problem = [NSString stringWithFormat:@"pixel format %lu does not take %lu samples", color, samples];
         }
         _ordered = true;

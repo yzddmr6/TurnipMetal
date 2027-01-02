@@ -111,6 +111,14 @@ constexpr Entry entries[] = {
     block(MTLPixelFormatETC2_RGB8_sRGB, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, 8),
     block(MTLPixelFormatETC2_RGB8A1, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, 8),
     block(MTLPixelFormatETC2_RGB8A1_sRGB, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, 8),
+    block(PVRTC_RGB_2BPP, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4),
+    block(PVRTC_RGB_2BPP_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, 4),
+    block(PVRTC_RGB_4BPP, VK_FORMAT_R8G8B8A8_UNORM, 8, 4, 4),
+    block(PVRTC_RGB_4BPP_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 8, 4, 4),
+    block(PVRTC_RGBA_2BPP, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4),
+    block(PVRTC_RGBA_2BPP_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, 4),
+    block(PVRTC_RGBA_4BPP, VK_FORMAT_R8G8B8A8_UNORM, 8, 4, 4),
+    block(PVRTC_RGBA_4BPP_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 8, 4, 4),
 #define ASTC(W, H) \
     block(MTLPixelFormatASTC_##W##x##H##_sRGB, VK_FORMAT_ASTC_##W##x##H##_SRGB_BLOCK, 16, W, H), \
     block(MTLPixelFormatASTC_##W##x##H##_LDR, VK_FORMAT_ASTC_##W##x##H##_UNORM_BLOCK, 16, W, H), \
@@ -180,11 +188,15 @@ MTLPixelFormat twin(MTLPixelFormat metal) {
     case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
     case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC7_RGBAUnorm:
     case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8A1:
+    case PVRTC_RGB_2BPP: case PVRTC_RGB_4BPP:
+    case PVRTC_RGBA_2BPP: case PVRTC_RGBA_4BPP:
         return MTLPixelFormat(metal + 1);
     case MTLPixelFormatR8Unorm_sRGB: case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC2_RGBA_sRGB:
     case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC7_RGBAUnorm_sRGB: case MTLPixelFormatEAC_RGBA8_sRGB:
     case MTLPixelFormatETC2_RGB8_sRGB: case MTLPixelFormatETC2_RGB8A1_sRGB:
+    case PVRTC_RGB_2BPP_sRGB: case PVRTC_RGB_4BPP_sRGB:
+    case PVRTC_RGBA_2BPP_sRGB: case PVRTC_RGBA_4BPP_sRGB:
         return MTLPixelFormat(metal - 1);
     default: break;
     }
