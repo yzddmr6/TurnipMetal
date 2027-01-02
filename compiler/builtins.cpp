@@ -849,6 +849,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
 
         // fragments
         {"get_num_patch_control_points", controlPoints},
+        {"get_vertex_value", [](const Call &c) -> Value { return {c.t.vertexValue(c.def(0), c.def(1), c.call.getType())}; }},
         {"discard_fragment", discard}, {"get_num_samples", [](const Call &c) -> Value { return {c.t.fit(nir_imm_int(c.b(), std::max<unsigned>(c.t.key.samples, 1)), c.call.getType())}; }},
 
         {"get_sample_position", [](const Call &c) -> Value { return {c.t.samplePosition(c.def(0))}; }},

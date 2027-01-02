@@ -240,6 +240,139 @@ declare float @air.interpolate_{where}_no_perspective.f32(ptr addrspace(1){more}
         with self.assertRaisesRegex(lab.Refused, 'tint has no location'):
             lab.compile(air.assemble(shade), lab.FRAGMENT)
 
+    def test_per_vertex_values(self):
+        """Pre-raster per-vertex inputs (vertex_value<T>) for scalar/vector floats, subnormal halfs, 1/8/16/32-bit integers, dynamic handles and corners, and vertex-side encoding."""
+        vv = lambda name, t, loc=None: (f'ptr addrspace(1) %{name}',
+                                        f'!"air.fragment_input", !"{name}", !"air.vertex_value"'
+                                        + (f', !"air.location", i32 {loc}' if loc is not None else '')
+                                        + f', !"air.arg_type_name", !"{t}", !"air.arg_name", !"{name}"')
+        shade = fragment('''%x = extractelement <4 x float> %position, i32 0
+%odd = fcmp ogt float %x, 8.0
+%pick = select i1 %odd, ptr addrspace(1) %a, ptr addrspace(1) %b
+%k = fptoui float %x to i32
+%f = call <2 x float> @pick_vv(ptr addrspace(1) %pick, i32 %k)
+%sf = call float @air.get_vertex_value.f32(ptr addrspace(1) %f1, i32 0)
+%sh = call half @air.get_vertex_value.f16(ptr addrspace(1) %h1, i32 1)
+%h = call <4 x half> @air.get_vertex_value.v4f16(ptr addrspace(1) %h4, i32 2)
+%i1 = call i32 @air.get_vertex_value.s.i32(ptr addrspace(1) %i, i32 0)
+%u2 = call <2 x i32> @air.get_vertex_value.u.v2i32(ptr addrspace(1) %u, i32 1)
+%i3 = call <3 x i32> @air.get_vertex_value.s.v3i32(ptr addrspace(1) %tri, i32 0)
+%i4 = call <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1) %big, i32 2)
+%s2 = call <2 x i16> @air.get_vertex_value.u.v2i16(ptr addrspace(1) %small, i32 1)
+%b2 = call <2 x i8> @air.get_vertex_value.u.v2i8(ptr addrspace(1) %bytes, i32 0)
+%fl = call i1 @air.get_vertex_value.u.i1(ptr addrspace(1) %flag, i32 2)
+%f0 = extractelement <2 x float> %f, i32 0
+%f0s = fadd float %f0, %sf
+%h0 = extractelement <4 x half> %h, i32 0
+%h0f = fpext half %h0 to float
+%shf = fpext half %sh to float
+%hsum = fadd float %h0f, %shf
+%u2x = extractelement <2 x i32> %u2, i32 0
+%i3z = extractelement <3 x i32> %i3, i32 2
+%i4w = extractelement <4 x i32> %i4, i32 3
+%s2x = extractelement <2 x i16> %s2, i32 1
+%s2z = zext i16 %s2x to i32
+%b2x = extractelement <2 x i8> %b2, i32 0
+%b2z = zext i8 %b2x to i32
+%flz = zext i1 %fl to i32
+%sum0 = add i32 %i1, %u2x
+%sum1 = add i32 %sum0, %i3z
+%sum2 = add i32 %sum1, %i4w
+%sum3 = add i32 %sum2, %s2z
+%sum4 = add i32 %sum3, %b2z
+%sum5 = add i32 %sum4, %flz
+%sumf = sitofp i32 %sum5 to float
+%r0 = insertelement <4 x float> undef, float %f0s, i32 0
+%r1 = insertelement <4 x float> %r0, float %hsum, i32 1
+%r2 = insertelement <4 x float> %r1, float %sumf, i32 2
+%r3 = insertelement <4 x float> %r2, float 1.0, i32 3
+ret <4 x float> %r3''', [('<4 x float> %position', '!"air.position"'),
+                          vv('a', 'float2', 0), vv('b', 'float2', 1), vv('h4', 'half4', 2), vv('i', 'int', 3), vv('u', 'uint2', 4),
+                          vv('big', 'int4', 5), vv('small', 'ushort2', 6), vv('tri', 'int3', 7), vv('f1', 'float', 8), vv('h1', 'half', 9),
+                          vv('bytes', 'uchar2', 10), vv('flag', 'bool', 11)], declarations='''define internal <2 x float> @pick_vv(ptr addrspace(1) %which, i32 %corner) noinline {
+%r = call <2 x float> @air.get_vertex_value.v2f32(ptr addrspace(1) %which, i32 %corner)
+ret <2 x float> %r
+}
+declare <2 x float> @air.get_vertex_value.v2f32(ptr addrspace(1), i32)
+declare float @air.get_vertex_value.f32(ptr addrspace(1), i32)
+declare half @air.get_vertex_value.f16(ptr addrspace(1), i32)
+declare <4 x half> @air.get_vertex_value.v4f16(ptr addrspace(1), i32)
+declare i32 @air.get_vertex_value.s.i32(ptr addrspace(1), i32)
+declare <2 x i32> @air.get_vertex_value.u.v2i32(ptr addrspace(1), i32)
+declare <3 x i32> @air.get_vertex_value.s.v3i32(ptr addrspace(1), i32)
+declare <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1), i32)
+declare <2 x i16> @air.get_vertex_value.u.v2i16(ptr addrspace(1), i32)
+declare <2 x i8> @air.get_vertex_value.u.v2i8(ptr addrspace(1), i32)
+declare i1 @air.get_vertex_value.u.i1(ptr addrspace(1), i32)''')
+        _, fs_header = lab.compile(air.assemble(shade), lab.FRAGMENT)
+        self.assertEqual(1, fs_header.varyings[30])                        # vertexNumbers
+        self.assertEqual(2, fs_header.varyings[31] >> 30)                  # intVertexMask
+        self.assertEqual((1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11),
+                         fs_header.varyings[31] & ((1 << 30) - 1))
+        self.assertEqual(0x56560005, fs_header.varyings[29])               # high half of location 5 (int4)
+        self.assertEqual(0x56560007, fs_header.varyings[28])               # high half of location 7 (int3)
+        # No barycentric_coord here, so flat.b and bary.f come solely from vertex_value<T>.
+        code = machine_code(shade, 'FRAGMENT')
+        self.assertIn('flat.b', code)
+        self.assertIn('bary.f', code)
+
+        # Draw the vertex shader compiled with fs_header.varyings against a plain fragment reader to verify exact 16-bit half encoding and subnormal half passthrough.
+        vertex = corners([('<2 x float>', '<float 1.0, float 2.0>', 0), ('<2 x float>', '<float 3.0, float 4.0>', 1),
+                          ('<4 x half>', '<half 0xH0001, half 0xH4000, half 0xH4200, half 0xH4400>', 2),
+                          ('i32', '123456', 3), ('<2 x i32>', '<i32 1, i32 -1>', 4),
+                          ('<4 x i32>', '<i32 1, i32 -2, i32 65537, i32 2143289345>', 5), ('<2 x i16>', '<i16 7, i16 -1>', 6),
+                          ('<3 x i32>', '<i32 1, i32 2, i32 65538>', 7), ('float', '2.5', 8), ('half', '0xH0001', 9),
+                          ('<2 x i8>', '<i8 3, i8 -1>', 10), ('i1', 'true', 11)])
+        vs_nir, vs_header = lab.compile(air.assemble(vertex), lab.VERTEX, varyings=fs_header.varyings)
+        reader = fragment('''%s0 = insertvalue { <4 x float>, <4 x float>, <4 x float> } undef, <4 x float> %lo, 0
+%s1 = insertvalue { <4 x float>, <4 x float>, <4 x float> } %s0, <4 x float> %hi, 1
+%hsub = insertelement <4 x float> zeroinitializer, float %sub, i32 0
+%out = insertvalue { <4 x float>, <4 x float>, <4 x float> } %s1, <4 x float> %hsub, 2
+ret { <4 x float>, <4 x float>, <4 x float> } %out''',
+                          [('<4 x float> %lo', '!"air.fragment_input", !"lo", !"air.flat", !"air.location", i32 5'),
+                           ('<4 x float> %hi', '!"air.fragment_input", !"hi", !"air.flat", !"air.location", i32 29'),
+                           ('float %sub', '!"air.fragment_input", !"sub", !"air.flat", !"air.location", i32 9')],
+                          outputs=('!{!"air.render_target", i32 0, i32 0}', '!{!"air.render_target", i32 1, i32 0}', '!{!"air.render_target", i32 2, i32 0}'),
+                          returns='{ <4 x float>, <4 x float>, <4 x float> }')
+        rd_nir, rd_header = lab.compile(air.assemble(reader), lab.FRAGMENT)
+        heap = lab.Heap()
+        t_lo, t_hi, t_sub = Target(heap), Target(heap), Target(heap)
+        rec_v, _ = lab.record(vs_header, heap)
+        rec_f, _ = lab.record(rd_header, heap)
+        d = lab.Draw(vertices=3, instances=1, topology=3, width=SIZE, height=SIZE, layers=1, samples=1, depth=-1)
+        d.colours[:] = [t_lo.slot, t_hi.slot, t_sub.slot] + [-1] * 5
+        d.constants[0], d.constants[1] = rec_v.address, rec_f.address
+        lab.gpu().gpu_draw(vs_nir, len(vs_nir), rd_nir, len(rd_nir), d)
+        self.assertEqual((1.0, 65534.0, 1.0, 1.0), t_lo.pixels()[0])
+        self.assertEqual((0.0, 65535.0, 1.0, 32704.0), t_hi.pixels()[0])
+        self.assertAlmostEqual(2.0 ** -24, t_sub.pixels()[0][0], 10)
+
+        # Implicit name matching (without air.location).
+        unnamed = fragment('''%v = call <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1) %col, i32 1)
+%f = sitofp <4 x i32> %v to <4 x float>
+ret <4 x float> %f''', [('ptr addrspace(1) %col', '!"air.fragment_input", !"generated(3colDv4_i)", !"air.vertex_value", !"air.arg_type_name", !"int4", !"air.arg_name", !"col"')],
+                           declarations='declare <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1), i32)')
+        _, unnamed_header = lab.compile(air.assemble(unnamed), lab.FRAGMENT)
+        self.assertNotEqual(0, unnamed_header.varyings[0])
+        self.assertEqual(0x56560000, unnamed_header.varyings[29])
+        self.assertEqual((2 << 30) | 1, unnamed_header.varyings[31])
+
+        # Location 30 collides with vertex numbers and is refused.
+        too_high = fragment('''%v = call <4 x float> @air.get_vertex_value.v4f32(ptr addrspace(1) %a, i32 0)
+ret <4 x float> %v''', [vv('a', 'float4', 30)], declarations='declare <4 x float> @air.get_vertex_value.v4f32(ptr addrspace(1), i32)')
+        with self.assertRaisesRegex(lab.Refused, 'more than 30 inputs'):
+            lab.compile(air.assemble(too_high), lab.FRAGMENT)
+
+        # 15 int4 vertex_value inputs need 30 user varyings + 2 vertex numbers + position = 33 (> 32 linkage limit), so refused.
+        fifteen_body = '\n'.join(
+            [f'%v{k} = call <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1) %i{k}, i32 0)' for k in range(15)] +
+            [f'%a{k} = add <4 x i32> %{"v0" if k == 1 else f"a{k - 1}"}, %v{k}' for k in range(1, 15)] +
+            ['%f = sitofp <4 x i32> %a14 to <4 x float>', 'ret <4 x float> %f'])
+        fifteen = fragment(fifteen_body, [vv(f'i{k}', 'int4', k) for k in range(15)],
+                           declarations='declare <4 x i32> @air.get_vertex_value.s.v4i32(ptr addrspace(1), i32)')
+        with self.assertRaisesRegex(lab.Refused, 'more than 29 varyings'):
+            lab.compile(air.assemble(fifteen), lab.FRAGMENT)
+
 
 class Positions(unittest.TestCase):
     def test_an_invariant_one_is_the_same_from_every_function(self):

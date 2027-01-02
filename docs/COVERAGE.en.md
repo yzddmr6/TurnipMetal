@@ -34,9 +34,9 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
-| Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
+| Apple 10 | 4 | 1 | 1 | 1 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **All** | **102** | **9** | **19** | **12** | **2** | **3** |
 
 ### Apple 2
 
@@ -218,12 +218,12 @@ The family is the first Apple GPU that has the feature. These are the features o
 
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
-| Access to pre-raster per-vertex values | ⬜ | Not written yet. The GPU can: barycentric coordinates read the same inputs. | | |
 | Depth bounds testing | 🔵 | No case sets the bounds. | | |
 | Indirect command buffer support for raster and depth/stencil state | ⬜ | Refused, unless the commands take all such state from the encoder. | | |
 | Universal texture compression | 🟡 | Textures that the CPU reads, sparse ones, volumes with mipmaps, RGB9E5 and Stencil8 stay uncompressed. | | |
 | Sampler minimum and maximum reduction | ✅ | | | `sampler.reduction-and-lod-bias` |
 | Sampler LOD bias | ✅ | | | `sampler.reduction-and-lod-bias` |
+| Access to pre-raster per-vertex values | ✅ | | | `fragment.per-vertex-values` |
 | Atomics on cube map and cube map array textures | ✅ | | | `compute.texture-and-cube-atomics` |
 
 ### Apple 11

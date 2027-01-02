@@ -2,6 +2,7 @@
 // What a fragment function is given and what becomes of its results.
 #import "../Gpu.h"
 #include "../expect/Raster.h"
+#include <array>
 #include <limits>
 
 using expect::centre;
@@ -278,6 +279,71 @@ fragment float4 f(float3 weights [[barycentric_coord]], uint primitive [[primiti
         }
         return {9, 9, 9, 9};
     }, 0.001f);
+}
+
+CASE("fragment.per-vertex-values") {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);
+    NSError *error;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float2 point; float value; int tag; };
+struct Out {
+    float4 position [[position]];
+    float2 pair [[user(loc0)]];
+    int4 bits [[user(loc1)]];
+    ushort2 small [[user(loc2)]];
+    half2 tiny [[user(loc3)]];
+};
+struct In {
+    vertex_value<float2> pair [[user(loc0)]];
+    vertex_value<int4> bits [[user(loc1)]];
+    vertex_value<ushort2> small [[user(loc2)]];
+    vertex_value<half2> tiny [[user(loc3)]];
+};
+vertex Out v(uint id [[vertex_id]], constant Vertex *vertices [[buffer(0)]]) {
+    Vertex p = vertices[id];
+    float2 place = float2(p.point.x / 48.0f - 1.0f, 1.0f - p.point.y / 48.0f);
+    int b = p.tag;
+    half2 sub = half2(as_type<half>(ushort(1u + id)), as_type<half>(ushort(0x8001u + id)));
+    return {float4(place, 0.5f, 1.0f), float2(p.value, -p.value), int4(b, -b, b * 65537 + 1, int(0x7fc00001u + uint(id))), ushort2(ushort(id + 1), ushort(65535 - id)), sub};
+}
+fragment float4 f(In in [[stage_in]], float3 weights [[barycentric_coord]]) {
+    float2 p0 = in.pair.get(vertex_index::first), p1 = in.pair.get(vertex_index::second), p2 = in.pair.get(vertex_index::third);
+    int4 b0 = in.bits.get(vertex_index::first), b1 = in.bits.get(vertex_index::second), b2 = in.bits.get(vertex_index::third);
+    ushort2 s0 = in.small.get(vertex_index::first), s1 = in.small.get(vertex_index::second), s2 = in.small.get(vertex_index::third);
+    half2 t0 = in.tiny.get(vertex_index::first), t2 = in.tiny.get(vertex_index::third);
+    bool okSub = as_type<ushort>(t0.x) == s0.x && as_type<ushort>(t0.y) == ushort(0x8000u + s0.x) && as_type<ushort>(t2.x) == s2.x;
+    bool okWeights = weights.x >= -0.01f && weights.y >= -0.01f && weights.z >= -0.01f && abs(weights.x + weights.y + weights.z - 1.0f) < 0.01f;
+    float okBits = (okSub && okWeights && b0.y == -b0.x && b1.z == b1.x * 65537 + 1 && b2.w == int(0x7fc00001u + uint(s2.x - 1u)) && s0.y == ushort(65536 - s0.x) && s1.x == ushort(s0.x + 1)) ? 1.0f : 0.0f;
+    return float4(p0.x, p1.x, p2.x, okBits);
+}
+)metal" options:options error:&error];
+    if (!made) refused(@"no Metal 4.1: %@", error.localizedDescription);
+    id<MTLRenderPipelineState> state = pipeline(renderDescriptor(made));
+    struct Vertex { float x, y, value; int32_t tag; };
+    Triangle triangles[] = {{{{0, 0}, {30, 0}, {0, 30}}}, {{{34, 30}, {60, 2}, {62, 31}}}, {{{79, 1}, {94, 30}, {65, 20}}},
+                            {{{0, 32}, {0, 62}, {30, 32}}}, {{{60, 34}, {34, 62}, {62, 63}}}, {{{65, 52}, {79, 33}, {94, 62}}}};
+    std::vector<Vertex> vertices;
+    for (int i = 0; i < 6; i++)
+        for (int c = 0; c < 3; c++)
+            vertices.push_back({float(triangles[i][c].x), float(triangles[i][c].y), float(i * 10 + c + 1), (i * 3 + c + 1) * (c == 1 ? -1 : 1)});
+    id<MTLBuffer> data = buffer(vertices);
+    id<MTLTexture> image = target(96, 96);
+    render(passTo(image, MTLClearColorMake(9, 9, 9, 9)), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:state];
+        [encoder setVertexBuffer:data offset:0 atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:18];
+    });
+    const Triangle *drawn = triangles;
+    expectPixels(image, @"per-vertex values", ^Color(int x, int y) {
+        for (int i = 0; i < 6; i++) {
+            if (!covers(drawn[i], centre(x, y))) continue;
+            return {float(i * 10 + 1), float(i * 10 + 2), float(i * 10 + 3), 1};
+        }
+        return {9, 9, 9, 9};
+    });
 }
 
 CASE("fragment.vertex-only") {

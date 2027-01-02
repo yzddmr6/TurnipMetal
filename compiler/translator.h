@@ -143,6 +143,7 @@ public:
     nir_def *plainSampler(VkFilter);                                      // one that assignArguments foresaw
     nir_def *samplePosition(nir_def *sample);          // from the pixel's corner
     nir_def *interpolate(nir_def *interpolant, unsigned components, bool perspective, llvm::function_ref<nir_def *(nir_deref_instr *)> at);
+    nir_def *vertexValue(nir_def *value, nir_def *corner, llvm::Type *);
     void when(nir_def *condition, llvm::function_ref<void()> then);
     void repeat(nir_def *count, llvm::function_ref<void(nir_def *)>);
     void repeatWhile(llvm::function_ref<nir_def *()> condition, llvm::function_ref<void()> body);
@@ -236,7 +237,12 @@ private:
     nir_def *shaderInput(unsigned location, llvm::Type *, const Item *);
     void keepFree(unsigned first, const char *what);
     nir_def *meshPrimitive();
+    void ensureVertexNumbers(const char *what);
+    void awayFromFirst(nir_def *away[3]);
+    nir_def *firstCorner();
     nir_def *vertexWeights(bool perspective);
+    bool isIntVertexValue(unsigned slot) const;
+    unsigned allocateHighVarying(unsigned low);
     void numberVertex();
     void output(const Item &, const Value &, llvm::Type *);
     void outputVariable(unsigned location, glsl_base_type, nir_def *, unsigned index = 0);
@@ -260,7 +266,14 @@ private:
     const llvm::Module &module;
     nir_shader *shader = nullptr;
     nir_variable *patch = nullptr;
+    nir_variable *vertexFirst = nullptr, *vertexCorners = nullptr;
     std::vector<nir_variable *> interpolants;          // the value of an interpolant<T> is its place here, for a program may choose one
+    struct VertexValue {
+        nir_variable *low, *high;
+        unsigned components;
+        bool isFloat, isInt32;
+    };
+    std::vector<VertexValue> vertexValues;             // the value of a vertex_value<T> is its place here, for a program may choose one
     nir_function_impl *impl = nullptr;
     Frame *frame = nullptr;
     std::vector<const llvm::Function *> calls;         // the functions being inlined

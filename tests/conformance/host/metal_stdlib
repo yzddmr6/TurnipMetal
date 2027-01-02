@@ -276,6 +276,11 @@ template <class T, interpolation> struct interpolant {
     T interpolate_at_offset(float2) const;
 };
 
+enum class vertex_index { first = 0, second = 1, third = 2 };
+template <class T> struct vertex_value {
+    T get(vertex_index) const;
+};
+
 template <class T> struct array_ref {
     const T &operator[](uint) const;
     uint size() const;

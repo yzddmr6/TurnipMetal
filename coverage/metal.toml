@@ -172,7 +172,7 @@ apple9 = [
 apple10 = [
   { name = "Sampler minimum and maximum reduction", status = "tested", cases = ["sampler.reduction-and-lod-bias"] },
   { name = "Sampler LOD bias", status = "tested", cases = ["sampler.reduction-and-lod-bias"] },
-  { name = "Access to pre-raster per-vertex values", status = "missing", en = "Not written yet. The GPU can: barycentric coordinates read the same inputs.", zh = "还没有写。硬件可以：重心坐标读的就是这些输入。" },
+  { name = "Access to pre-raster per-vertex values", status = "tested", cases = ["fragment.per-vertex-values"] },
   { name = "Depth bounds testing", status = "untested", en = "No case sets the bounds.", zh = "没有用例设置深度范围。" },
   { name = "Indirect command buffer support for raster and depth/stencil state", status = "missing", en = "Refused, unless the commands take all such state from the encoder.", zh = "除非命令全部沿用编码器的状态，否则报错。" },
   { name = "Atomics on cube map and cube map array textures", status = "tested", cases = ["compute.texture-and-cube-atomics"] },

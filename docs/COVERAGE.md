@@ -34,9 +34,9 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
-| Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
+| Apple 10 | 4 | 1 | 1 | 1 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **102** | **9** | **19** | **12** | **2** | **3** |
 
 ### Apple 2
 
@@ -218,12 +218,12 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
-| Access to pre-raster per-vertex values | ⬜ | 还没有写。硬件可以：重心坐标读的就是这些输入。 | | |
 | Depth bounds testing | 🔵 | 没有用例设置深度范围。 | | |
 | Indirect command buffer support for raster and depth/stencil state | ⬜ | 除非命令全部沿用编码器的状态，否则报错。 | | |
 | Universal texture compression | 🟡 | CPU 可读的贴图、稀疏贴图、带多级渐远的三维贴图、RGB9E5 和 Stencil8 不压缩。 | | |
 | Sampler minimum and maximum reduction | ✅ | | | `sampler.reduction-and-lod-bias` |
 | Sampler LOD bias | ✅ | | | `sampler.reduction-and-lod-bias` |
+| Access to pre-raster per-vertex values | ✅ | | | `fragment.per-vertex-values` |
 | Atomics on cube map and cube map array textures | ✅ | | | `compute.texture-and-cube-atomics` |
 
 ### Apple 11

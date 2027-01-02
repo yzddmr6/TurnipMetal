@@ -513,10 +513,21 @@ std::optional<unsigned> Translator::varying(const Item &item) {
 
 // Of the last varyings, which stand for what the function asks of the rasterizer.
 void Translator::keepFree(unsigned first, const char *what) {
+    unsigned count = 0;
     for (auto &input : entry.inputs)
-        if (input.kind() == "fragment_input" && input.value("location").value_or(0) >= int64_t(first))
-            throw Refusal(std::string("A fragment function with ") + what + " has more than " + std::to_string(first) + " inputs");
+        if (input.kind() == "fragment_input") {
+            if (input.value("location").value_or(0) >= int64_t(first))
+                throw Refusal(std::string("A fragment function with ") + what + " has more than " + std::to_string(first) + " inputs");
+            ++count;
+        } else if (input.kind() == "primitive_id" && key.meshed) ++count;
+    if (first == shader::vertexNumberVarying && count >= shader::vertexNumberVarying)
+        throw Refusal(std::string("A fragment function with ") + what + " has more than " + std::to_string(shader::vertexNumberVarying - 1) + " varyings");
 }
+
+// Integer vertex_value<T> inputs cannot go through bary.f as raw bits (subnormals flush to zero, negative values turn into NaN), so the
+// vertex stage encodes them as exact 16-bit floats (two slots for 3- or 4-component 32-bit integers). Top bits 0b10 in varyings[31] mark
+// the 30-bit slot mask; an extra slot holding intVertexHigh | low carries the upper 16 bits of a 32-bit vec3/vec4 input.
+constexpr uint32_t intVertexMask = 2u << 30, intVertexHigh = 0x56560000u;
 
 // What the mesh function set: the hardware counts the primitives of each of its threadgroups.
 nir_def *Translator::meshPrimitive() {
@@ -525,10 +536,13 @@ nir_def *Translator::meshPrimitive() {
     return shaderInput(VARYING_SLOT_VAR0 + shader::primitiveNumberVarying, llvm::Type::getInt32Ty(module.getContext()), nullptr);
 }
 
-// The rasterizer starts at any corner of a triangle, another one for each, and goes on in the vertices' order. Its weights belong to the
-// vertices from there. The corner whose number is the first vertex's says where that is.
-nir_def *Translator::vertexWeights(bool perspective) {
-    keepFree(shader::vertexNumberVarying, "barycentric coordinates");
+// The rasterizer starts at any corner of a triangle, another one for each, and goes on in the vertices' order. Its weights and corners
+// belong to the vertices from there. The corner whose number is the first vertex's says where that is.
+void Translator::ensureVertexNumbers(const char *what) {
+    keepFree(shader::vertexNumberVarying, what);
+    if (vertexFirst) return;
+    if (stage.varyings[shader::vertexNumberVarying] || stage.varyings[shader::vertexNumberVarying + 1])
+        throw Refusal(std::string("A fragment function with ") + what + " has more than " + std::to_string(shader::vertexNumberVarying) + " inputs");
     auto numbers = [&](unsigned varying, const glsl_type *g, glsl_interp_mode mode) {
         stage.varyings[varying] = shader::vertexNumbers;
         auto *v = nir_variable_create(shader, nir_var_shader_in, g, "vertex number");
@@ -536,19 +550,93 @@ nir_def *Translator::vertexWeights(bool perspective) {
         v->data.interpolation = mode;
         return v;
     };
-    nir_def *first = nir_load_var(&b, numbers(shader::vertexNumberVarying, glsl_vec2_type(), INTERP_MODE_FLAT));
-    auto *corners = numbers(shader::vertexNumberVarying + 1, glsl_array_type(glsl_vec2_type(), 3, 0), INTERP_MODE_EXPLICIT);
-    corners->data.per_vertex = true;
-    nir_def *away[3];
+    vertexFirst = numbers(shader::vertexNumberVarying, glsl_vec2_type(), INTERP_MODE_FLAT);
+    vertexCorners = numbers(shader::vertexNumberVarying + 1, glsl_array_type(glsl_vec2_type(), 3, 0), INTERP_MODE_EXPLICIT);
+    vertexCorners->data.per_vertex = true;
+}
+
+void Translator::awayFromFirst(nir_def *away[3]) {
+    nir_def *first = nir_load_var(&b, vertexFirst);
     for (unsigned i = 0; i < 3; ++i) {
-        nir_def *d = nir_fabs(&b, nir_fsub(&b, nir_load_array_var_imm(&b, corners, i), first));
+        nir_def *d = nir_fabs(&b, nir_fsub(&b, nir_load_array_var_imm(&b, vertexCorners, i), first));
         away[i] = nir_fadd(&b, nir_channel(&b, d, 0), nir_channel(&b, d, 1));
     }
+}
+
+nir_def *Translator::firstCorner() {
+    nir_def *away[3];
+    awayFromFirst(away);
+    return nir_bcsel(&b, nir_flt(&b, away[0], nir_fmin(&b, away[1], away[2])), nir_imm_int(&b, 0),
+                     nir_bcsel(&b, nir_flt(&b, away[1], away[2]), nir_imm_int(&b, 1), nir_imm_int(&b, 2)));
+}
+
+nir_def *Translator::vertexWeights(bool perspective) {
+    ensureVertexNumbers("barycentric coordinates");
+    nir_def *away[3];
+    awayFromFirst(away);
     const auto mode = perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE;
     nir_def *ij = nir_load_barycentric_pixel(&b, 32, .interp_mode = mode), *y = nir_channel(&b, ij, 0), *z = nir_channel(&b, ij, 1);
     nir_def *x = nir_fsub(&b, nir_fsub_imm(&b, 1.0, y), z);
     return nir_bcsel(&b, nir_flt(&b, away[0], nir_fmin(&b, away[1], away[2])), nir_vec3(&b, x, y, z),
                      nir_bcsel(&b, nir_flt(&b, away[1], away[2]), nir_vec3(&b, y, z, x), nir_vec3(&b, z, x, y)));
+}
+
+bool Translator::isIntVertexValue(unsigned slot) const {
+    const uint32_t mask = key.varyings[shader::vertexNumberVarying + 1];
+    return asksVertices() && (mask >> 30) == 2 && slot < shader::vertexNumberVarying && (mask >> slot & 1);
+}
+
+unsigned Translator::allocateHighVarying(unsigned low) {
+    uint32_t used = 1u << low;
+    for (auto &input : entry.inputs) {
+        if (input.kind() == "fragment_input") {
+            if (auto loc = input.value("location"); loc && *loc >= 0 && *loc < int64_t(shader::vertexNumberVarying)) used |= 1u << *loc;
+        } else if (input.kind() == "primitive_id" && key.meshed) used |= 1u << shader::primitiveNumberVarying;
+    }
+    for (unsigned i = 0; i < shader::vertexNumberVarying; ++i)
+        if (stage.varyings[i]) used |= 1u << i;
+    // Turnip's ir3_shader_linkage holds 32 entries: position plus the two vertex-number varyings leave 29 user slots.
+    if (std::popcount(used) >= int(shader::vertexNumberVarying - 1))
+        throw Refusal("A fragment function with per-vertex values has more than " + std::to_string(shader::vertexNumberVarying - 1) + " varyings");
+    for (int h = int(shader::vertexNumberVarying) - 1; h >= 0; --h)
+        if (!(used >> h & 1)) {
+            stage.varyings[h] = intVertexHigh | low;
+            return unsigned(h);
+        }
+    throw Refusal("A fragment function with per-vertex values has more than " + std::to_string(shader::vertexNumberVarying - 1) + " varyings");
+}
+
+nir_def *Translator::vertexValue(nir_def *handle, nir_def *corner, llvm::Type *t) {
+    const unsigned components = glsl_get_vector_elements(type(t));
+    const bool isFloat = t->isFPOrFPVectorTy(), isInt32 = !isFloat && t->getScalarSizeInBits() == 32;
+    nir_def *sum = nir_iadd(&b, firstCorner(), nir_u2u32(&b, corner));
+    nir_def *hw = nir_bcsel(&b, nir_uge_imm(&b, sum, 3), nir_iadd_imm(&b, sum, -3), sum);
+    auto atCorner = [&](nir_variable *v) {
+        nir_def *c0 = nir_load_array_var_imm(&b, v, 0), *c1 = nir_load_array_var_imm(&b, v, 1), *c2 = nir_load_array_var_imm(&b, v, 2);
+        return nir_bcsel(&b, nir_ieq_imm(&b, hw, 0), c0, nir_bcsel(&b, nir_ieq_imm(&b, hw, 1), c1, c2));
+    };
+    nir_def *value = zero(t).def;
+    for (unsigned i = 0; i < vertexValues.size(); ++i) {
+        const auto &vv = vertexValues[i];
+        if (vv.components != components || vv.isFloat != isFloat || vv.isInt32 != isInt32) continue;
+        nir_def *loaded;
+        if (vv.isFloat) loaded = atCorner(vv.low);
+        else if (!vv.isInt32) loaded = nir_f2u32(&b, atCorner(vv.low));
+        else {
+            nir_def *lo, *hi;
+            if (vv.components <= 2) {
+                nir_def *packed = atCorner(vv.low);
+                lo = nir_channels(&b, packed, nir_component_mask(vv.components));
+                hi = nir_channels(&b, packed, nir_component_mask(vv.components) << vv.components);
+            } else {
+                lo = atCorner(vv.low);
+                hi = atCorner(vv.high);
+            }
+            loaded = nir_ior(&b, nir_f2u32(&b, lo), nir_ishl_imm(&b, nir_f2u32(&b, hi), 16));
+        }
+        value = nir_bcsel(&b, nir_ieq_imm(&b, handle, i), fit(loaded, t), value);
+    }
+    return value;
 }
 
 void Translator::numberVertex() {
@@ -612,6 +700,39 @@ Value Translator::argument(const Input &input) {
             const auto type = input.text("arg_type_name");                  // float, half2 and so on
             interpolants.push_back(inputVariable(VARYING_SLOT_VAR0 + *slot, true, type.empty() || !isdigit(type.back()) ? 1 : type.back() - '0', &input));
             return {nir_imm_int64(&b, interpolants.size() - 1)};
+        }
+        if (input.has("vertex_value")) {
+            ensureVertexNumbers("per-vertex values");
+            auto name = input.text("arg_type_name");
+            const unsigned components = !name.empty() && isdigit(name.back()) ? name.back() - '0' : 1;
+            if (!name.empty() && isdigit(name.back())) name = name.drop_back();
+            const bool isFloat = name == "float" || name == "half";
+            const bool isInt32 = name == "int" || name == "uint";
+            const bool isIntSmall = name == "short" || name == "ushort" || name == "char" || name == "uchar" || name == "bool";
+            if (!components || components > 4 || (!isFloat && !isInt32 && !isIntSmall))
+                throw Refusal("The per-vertex input " + input.name() + " has a type that is not supported");
+            auto perVertex = [&](unsigned loc, unsigned lanes) {
+                auto *v = nir_variable_create(shader, nir_var_shader_in, glsl_array_type(vector(GLSL_TYPE_FLOAT, lanes), 3, 0), "vertex value");
+                v->data.location = VARYING_SLOT_VAR0 + loc;
+                v->data.interpolation = INTERP_MODE_EXPLICIT;
+                v->data.per_vertex = true;
+                return v;
+            };
+            nir_variable *low = nullptr, *high = nullptr;
+            if (isFloat) low = perVertex(*slot, components);
+            else {
+                auto &mask = stage.varyings[shader::vertexNumberVarying + 1];
+                if ((mask >> 30) != 2) mask = intVertexMask;
+                mask |= 1u << *slot;
+                if (!isInt32) low = perVertex(*slot, components);
+                else if (components <= 2) low = perVertex(*slot, 2 * components);
+                else {
+                    low = perVertex(*slot, components);
+                    high = perVertex(allocateHighVarying(*slot), components);
+                }
+            }
+            vertexValues.push_back({low, high, components, isFloat, isInt32});
+            return {nir_imm_int64(&b, vertexValues.size() - 1)};
         }
         return {shaderInput(VARYING_SLOT_VAR0 + *slot, t, &input)};
     }
@@ -689,8 +810,29 @@ void Translator::output(const Item &item, const Value &value, llvm::Type *t) {
     nir_def *x = value.def;
     if (!x) throw Refusal("The output attribute " + kind.str() + " is not supported");
     if (kind == "vertex_output" || kind == "mesh_vertex_data" || kind == "mesh_primitive_data") {      // without a location nobody reads it
-        if (auto slot = varying(item))
-            outputVariable(VARYING_SLOT_VAR0 + *slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? finite(&b, number(x)) : index(x));
+        if (auto slot = varying(item)) {
+            if (!isFloat && isIntVertexValue(*slot)) {
+                if (x->bit_size <= 16) {
+                    nir_def *u = x->bit_size == 1 ? nir_b2i32(&b, x) : nir_u2u32(&b, x);
+                    outputVariable(VARYING_SLOT_VAR0 + *slot, GLSL_TYPE_FLOAT, nir_u2f32(&b, u));
+                } else {
+                    nir_def *lo = nir_u2f32(&b, nir_iand_imm(&b, x, 0xffff)), *hi = nir_u2f32(&b, nir_ushr_imm(&b, x, 16));
+                    if (x->num_components <= 2) {
+                        nir_def *lanes[4];
+                        for (unsigned i = 0; i < x->num_components; ++i) {
+                            lanes[i] = nir_channel(&b, lo, i);
+                            lanes[x->num_components + i] = nir_channel(&b, hi, i);
+                        }
+                        outputVariable(VARYING_SLOT_VAR0 + *slot, GLSL_TYPE_FLOAT, nir_vec(&b, lanes, 2 * x->num_components));
+                    } else {
+                        outputVariable(VARYING_SLOT_VAR0 + *slot, GLSL_TYPE_FLOAT, lo);
+                        if (auto *found = std::find(key.varyings, key.varyings + shader::vertexNumberVarying, intVertexHigh | *slot);
+                            found != key.varyings + shader::vertexNumberVarying)
+                            outputVariable(VARYING_SLOT_VAR0 + unsigned(found - key.varyings), GLSL_TYPE_FLOAT, hi);
+                    }
+                }
+            } else outputVariable(VARYING_SLOT_VAR0 + *slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? finite(&b, number(x)) : index(x));
+        }
     } else if (kind == "position") {
         auto *v = nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(), "position");
         v->data.location = VARYING_SLOT_POS;
