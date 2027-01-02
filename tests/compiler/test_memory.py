@@ -943,8 +943,20 @@ store i32 %i0, ptr addrspace(1) %b
                                               '!91 = distinct !{!91, !{!"llvm.loop.unroll.disable"}}\n')
         big_disabled, d_big = budget_shader('', '!91 = distinct !{!91, !{!"llvm.loop.unroll.disable"}}\n')
         # Small 2-trip loop unrolls, oversized 64-trip loop (> 8192 IR instructions) does not.
-        self.assertNotEqual(list(compile(plain, d_plain)[1].codeBytes), list(compile(both_disabled, d_both)[1].codeBytes))
-        self.assertEqual(list(compile(plain, d_plain)[1].codeBytes), list(compile(big_disabled, d_big)[1].codeBytes))
+        # Compare native disassembly (last CL prog) rather than 128-byte-aligned codeBytes.
+        def native(body, decls):
+            src = f'''{DECLARATIONS}{decls}
+define void @test(ptr addrspace(1) %b) {{
+{body}ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @test, !{{}}, !{{!{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}}}}}}
+'''
+            import test_stages
+            return test_stages.machine_code(src).split('Native code')[-1]
+        n_plain = native(plain, d_plain)
+        self.assertNotEqual(n_plain, native(both_disabled, d_both))
+        self.assertEqual(n_plain, native(big_disabled, d_big))
 
     def test_leaves_room_for_marked_loops(self):
         """The marked loop takes 6400 of the 8192 instructions, wherever it stands. The other would take 2000."""

@@ -51,9 +51,9 @@ define {returns} @shade({", ".join(p for p, _ in inputs)}) {{
 '''
 
 
-def machine_code(source, stage='COMPUTE'):
+def machine_code(source, stage='COMPUTE', takes_commands=False):
     """What the compiler for the GPU says of a function, the machine code last."""
-    return subprocess.run([sys.executable, '-c', f'import air, lab, sys; lab.compile(air.assemble(sys.stdin.read()), lab.{stage})'], input=source, text=True,
+    return subprocess.run([sys.executable, '-c', f'import air, lab, sys; lab.compile(air.assemble(sys.stdin.read()), lab.{stage}, takes_commands={takes_commands!r})'], input=source, text=True,
                           env={**os.environ, 'IR3_SHADER_DEBUG': {'COMPUTE': 'cs', 'FRAGMENT': 'fs'}[stage]}, cwd=Path(__file__).parent, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, check=True).stdout
 
@@ -571,9 +571,27 @@ declare void @air.write_texture_2d.u.v4i64(ptr addrspace(1), <2 x i32>, <4 x i64
 %v = extractvalue { <4 x float>, i8 } %t0, 0
 %r0 = extractelement <4 x float> %v, i32 0""", [], ['float'], 'declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)',
                             extra=[('ptr addrspace(1) %t', '!"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample"')])
-        preamble, body = machine_code(source).split('Native code')[0].split('@preamble_end_ir3')
-        self.assertIn('@load_global_offset', preamble)
+        mc = machine_code(source)
+        preamble, body = mc.split('Native code')[0].split('@preamble_end_ir3')
+        self.assertTrue('@copy_global_to_uniform_ir3' in preamble or '@load_global_offset' in preamble)
         self.assertNotIn('@load_global_offset', body)
+        self.assertIn('1 early-preamble', mc.split('Native code')[1])
+        self.assertIn('ldg.k', mc.split('Native code')[1])
+        # Post-RA scheduling must keep ldg.k before any preamble instruction that reads its constant slot.
+        native_lines = mc.split('Native code')[1].splitlines()
+        ldg_idx = [i for i, l in enumerate(native_lines) if 'ldg.k' in l]
+        self.assertTrue(ldg_idx)
+        shpe_idx = next(i for i, l in enumerate(native_lines) if 'shpe' in l)
+        self.assertLess(max(ldg_idx), shpe_idx)
+
+    def test_ldg_k_large_offset_encodes_immediate(self):
+        """A >=256-byte argument-table offset keeps ldg.k with an immediate offset and early preamble."""
+        source = air.kernel('%x = load i32, ptr addrspace(1) %b20\n%r0 = add i32 %x, %i', [], ['i32'], '',
+                            extra=[('ptr addrspace(1) %b20', '!"air.buffer", !"air.location_index", i32 20, i32 1, !"air.read"')])
+        native = machine_code(source, takes_commands=True).split('Native code')[-1]
+        self.assertIn('1 early-preamble', native)
+        self.assertIn('ldg.k.u32', native)
+        self.assertIn('+320]', native)
 
     def test_a_level_that_may_be_none_is_not_fetched_ahead(self):
         """QuartzCore writes a level one above the one that it is told, unless that is the first. The descriptor of level -1 is outside of the heap."""

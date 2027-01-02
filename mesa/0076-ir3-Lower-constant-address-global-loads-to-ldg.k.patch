@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scmmm <1354566808@qq.com>
+Date: Sat, 2 Jan 2027 08:50:00 +0800
+Subject: [PATCH] ir3: Lower constant-address global loads to ldg.k for early preamble
+
+Allow constant-address load_global_offset (such as Metal's argument record
+loaded from push constants) to lower to ldg.k instead of per-fiber GPR ldg
+loads, accept OPC_LDG_K immediates in ir3_valid_immediate, fold large or
+multi-chunk ldg.k offsets into the 64-bit base address without overflowing
+the 13-bit signed OFF field, and emit shared-register sources for preamble
+descriptor prefetches (resinfo.b, ldc, prefetch_sam) after start-block
+constant copies with full const-write tracking in ir3_sched, ir3_postsched,
+and ir3_legalize so Adreno 830 enables hardware early_preamble.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 1ceb90c..23ddfb8 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -2060,6 +2060,7 @@ ir3_valid_immediate(struct ir3_instruction *instr, int32_t immed)
+       case OPC_LDP:
+       case OPC_STP:
+       case OPC_LDG:
++      case OPC_LDG_K:
+       case OPC_STG:
+       case OPC_SPILL_MACRO:
+       case OPC_RELOAD_MACRO:
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index e3f78ff..5b0ed8c 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1275,9 +1275,11 @@ emit_intrinsic_copy_global_to_uniform(struct ir3_context *ctx,
+ 
+    struct ir3_instruction *addr =
+       ir3_collect(b, ir3_get_src_shared(ctx, &intr->src[0], true)[0]);
+-   struct ir3_instruction *ldg = ir3_LDG_K(b, create_immed(b, dst_imm), 0, addr, 0, 
++   struct ir3_instruction *ldg = ir3_LDG_K(b, create_immed(b, dst_imm), 0, addr, 0,
+                                            create_immed(b, addr_offset), 0,
+                                            create_immed(b, size), 0);
++   ldg->cat6.dst_offset = dst;
++   ldg->cat6.iim_val = size;
+    ldg->barrier_class = ldg->barrier_conflict = IR3_BARRIER_CONST_W;
+    ldg->cat6.type = TYPE_U32;
+ 
+@@ -1807,7 +1809,7 @@ struct bindless_ref_info {
+ };
+ 
+ static struct bindless_ref_info
+-get_bindless_ref(struct ir3_context *ctx, nir_src *src, bool is_sampler)
++get_bindless_ref(struct ir3_context *ctx, nir_src *src, bool is_sampler, bool use_shared)
+ {
+    struct bindless_ref_info info = {0};
+    if (!src) {
+@@ -1824,7 +1826,9 @@ get_bindless_ref(struct ir3_context *ctx, nir_src *src, bool is_sampler)
+    nir_intrinsic_instr *bindless_resource = ir3_bindless_resource(*src);
+    assert(bindless_resource);
+    info.desc_set = nir_intrinsic_desc_set(bindless_resource);
+-   info.index = ir3_get_src(ctx, &bindless_resource->src[0])[0];
++   info.index = use_shared
++      ? ir3_get_src_shared(ctx, &bindless_resource->src[0], true)[0]
++      : ir3_get_src(ctx, &bindless_resource->src[0])[0];
+    if (nir_src_is_const(bindless_resource->src[0])) {
+       info.is_const = true;
+       info.const_index = nir_src_as_uint(bindless_resource->src[0]);
+@@ -1835,7 +1839,8 @@ get_bindless_ref(struct ir3_context *ctx, nir_src *src, bool is_sampler)
+ 
+ static struct tex_src_info
+ get_bindless_samp_src(struct ir3_context *ctx, nir_src *tex,
+-                      nir_src *samp, nir_src *tex2, nir_src *samp2)
++                      nir_src *samp, nir_src *tex2, nir_src *samp2,
++                      bool use_shared)
+ {
+    struct ir3_builder *b = &ctx->build;
+    struct tex_src_info info = {0};
+@@ -1845,9 +1850,9 @@ get_bindless_samp_src(struct ir3_context *ctx, nir_src *tex,
+    /* Gather information required to determine which encoding to
+     * choose as well as for prefetch.
+     */
+-   struct bindless_ref_info tex_info = get_bindless_ref(ctx, tex, false);
+-   struct bindless_ref_info samp_info = get_bindless_ref(ctx, samp, true);
+-   struct bindless_ref_info tex2_info = get_bindless_ref(ctx, tex2, false);
++   struct bindless_ref_info tex_info = get_bindless_ref(ctx, tex, false, use_shared);
++   struct bindless_ref_info samp_info = get_bindless_ref(ctx, samp, true, use_shared);
++   struct bindless_ref_info tex2_info = get_bindless_ref(ctx, tex2, false, use_shared);
+    /* NOTE: The QC implementation completely ignores samp2 (reference
+     * sampler), in both the A1 and S2EN cases.
+     */
+@@ -1929,9 +1934,9 @@ get_bindless_samp_src(struct ir3_context *ctx, nir_src *tex,
+       /* Note: the indirect source is now a vec2 instead of hvec2
+        */
+       if (!tex_info.index)
+-         tex_info.index = create_immed(b, 0);
++         tex_info.index = create_immed_shared(b, 0, use_shared);
+       if (!samp_info.index)
+-         samp_info.index = create_immed(b, 0);
++         samp_info.index = create_immed_shared(b, 0, use_shared);
+ 
+       info.samp_tex = ir3_collect(b, tex_info.index, samp_info.index);
+    }
+@@ -3478,7 +3483,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    }
+    case nir_intrinsic_prefetch_sam_ir3: {
+       struct tex_src_info info =
+-         get_bindless_samp_src(ctx, &intr->src[0], &intr->src[1], NULL, NULL);
++         get_bindless_samp_src(ctx, &intr->src[0], &intr->src[1], NULL, NULL,
++                               ctx->compiler->info->props.has_scalar_alu);
+       struct ir3_instruction *sam =
+          emit_sam(ctx, OPC_SAM, info, TYPE_F32, 0b1111, NULL, NULL);
+ 
+@@ -3493,7 +3499,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+       break;
+    }
+    case nir_intrinsic_prefetch_tex_ir3: {
+-      struct ir3_instruction *idx = ir3_get_src(ctx, &intr->src[0])[0];
++      bool use_shared = ctx->compiler->info->props.has_scalar_alu;
++      struct ir3_instruction *idx = ir3_get_src_shared(ctx, &intr->src[0], use_shared)[0];
+       struct ir3_instruction *resinfo = ir3_RESINFO(b, idx, 0);
+       resinfo->cat6.iim_val = 1;
+       resinfo->cat6.d = 1;
+@@ -3509,8 +3516,9 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+       break;
+    }
+    case nir_intrinsic_prefetch_ubo_ir3: {
++      bool use_shared = ctx->compiler->info->props.has_scalar_alu;
+       struct ir3_instruction *offset = create_immed(b, 0);
+-      struct ir3_instruction *idx = ir3_get_src(ctx, &intr->src[0])[0];
++      struct ir3_instruction *idx = ir3_get_src_shared(ctx, &intr->src[0], use_shared)[0];
+       struct ir3_instruction *ldc = ir3_LDC(b, idx, 0, offset, 0);
+       ldc->cat6.iim_val = 1;
+       ldc->cat6.type = TYPE_U32;
+@@ -3679,7 +3687,7 @@ get_tex_samp_tex_src(struct ir3_context *ctx, nir_tex_instr *tex)
+                                    texture_idx >= 0 ? &tex->src[texture_idx].src : NULL,
+                                    sampler_idx >= 0 ? &tex->src[sampler_idx].src : NULL,
+                                    texture2_idx >= 0 ? &tex->src[texture2_idx].src : NULL,
+-                                   sampler2_idx >= 0 ? &tex->src[sampler2_idx].src : NULL);
++                                   sampler2_idx >= 0 ? &tex->src[sampler2_idx].src : NULL, false);
+ 
+       if (tex->texture_non_uniform || tex->sampler_non_uniform ||
+           tex->texture_2_non_uniform || tex->sampler_2_non_uniform)
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 98a0a64..dc1452c 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -274,7 +274,7 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
+       unsigned const_dst = n->cat6.dst_offset;
+       unsigned const_size = n->cat6.iim_val;
+       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
+-   } else if (n->opc == OPC_LDC_K) {
++   } else if (n->opc == OPC_LDC_K || n->opc == OPC_LDG_K) {
+       unsigned const_dst = n->cat6.dst_offset;
+       unsigned const_size = n->cat6.iim_val * 4;
+       BITSET_SET_COUNT(state->needs_sy_for_const, const_dst, const_size);
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+index 7b07605..f63d79e 100644
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -24,6 +24,8 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
+       offset = nir_src_as_uint(instr->src[1]);
+       if (nir_intrinsic_has_offset_shift(instr))
+          offset <<= nir_intrinsic_offset_shift(instr);
++      if (instr->intrinsic == nir_intrinsic_load_global_offset)
++         offset += nir_intrinsic_base(instr);
+       size = nir_intrinsic_dest_components(instr) * 4;
+    }
+ 
+@@ -386,6 +388,18 @@ rematerialize_load_global_bases(nir_shader *nir,
+    return true;
+ }
+ 
++static nir_def *
++add_u64_u32(nir_builder *b, nir_def *base, uint32_t delta)
++{
++   nir_def *delta_val = nir_imm_int(b, delta);
++   nir_def *base_lo = nir_unpack_64_2x32_split_x(b, base);
++   nir_def *base_hi = nir_unpack_64_2x32_split_y(b, base);
++   base_lo = nir_iadd(b, base_lo, delta_val);
++   nir_def *carry = nir_b2i32(b, nir_ult(b, base_lo, delta_val));
++   base_hi = nir_iadd(b, base_hi, carry);
++   return nir_pack_64_2x32_split(b, base_lo, base_hi);
++}
++
+ static bool
+ copy_global_to_uniform(nir_shader *nir, struct ir3_ubo_analysis_state *state)
+ {
+@@ -393,7 +407,8 @@ copy_global_to_uniform(nir_shader *nir, struct ir3_ubo_analysis_state *state)
+       return false;
+ 
+    nir_function_impl *preamble = nir_shader_get_preamble(nir);
+-   nir_builder _b = nir_builder_at(nir_after_impl(preamble));
++   nir_builder _b =
++      nir_builder_at(nir_after_block_before_jump(nir_start_block(preamble)));
+    nir_builder *b = &_b;
+ 
+    for (unsigned i = 0; i < state->num_enabled; i++) {
+@@ -404,27 +419,25 @@ copy_global_to_uniform(nir_shader *nir, struct ir3_ubo_analysis_state *state)
+          ir3_rematerialize_def_for_preamble(b, range->ubo.global_base, NULL,
+                                             NULL);
+       unsigned start = range->start;
+-      if (start > (1 << 10)) {
++      if (start >= (1 << 10)) {
+          /* This is happening pretty late, so we need to add the offset
+           * manually ourselves.
+           */
+-         nir_def *start_val = nir_imm_int(b, start);
+-         nir_def *base_lo = nir_unpack_64_2x32_split_x(b, base);
+-         nir_def *base_hi = nir_unpack_64_2x32_split_y(b, base);
+-         nir_def *carry = nir_b2i32(b, nir_ult(b, base_lo, start_val));
+-         base_lo = nir_iadd(b, base_lo, start_val);
+-         base_hi = nir_iadd(b, base_hi, carry);
+-         base = nir_pack_64_2x32_split(b, base_lo, base_hi);
++         base = add_u64_u32(b, base, start);
+          start = 0;
+       }
+ 
+       unsigned size = (range->end - range->start);
+-      /* ldg.k can copy at most 256 vec4s. */
++      /* ldg.k can copy at most 256 vec4s (4096 bytes) and its 13-bit signed
++       * OFF field covers [-4096, 4095], so advance base per chunk.
++       */
+       for (unsigned offset = 0; offset < size; offset += 256 * 16) {
++         if (offset > 0)
++            base = add_u64_u32(b, base, 256 * 16);
+          unsigned const_offset = range->offset / 4 + offset / 4;
+          nir_copy_global_to_uniform_ir3(
+             b, base, .access = range->can_speculate ? ACCESS_CAN_SPECULATE : 0,
+-            .base = start + offset, .range_base = const_offset,
++            .base = start, .range_base = const_offset,
+             .range = MIN2(256, (size - offset) / 16));
+       }
+    }
+@@ -495,11 +508,23 @@ ir3_nir_can_lower_to_ldg_k(nir_intrinsic_instr *intrin)
+    if (intrin->intrinsic != nir_intrinsic_load_global_offset)
+       return false;
+ 
+-   /* TODO handle non-aligned accesses */
+-   if (nir_intrinsic_align_mul(intrin) < 16 ||
+-       nir_intrinsic_align_offset(intrin) % 16 != 0)
++   if (intrin->def.bit_size != 32)
+       return false;
+ 
++   if (nir_intrinsic_align_mul(intrin) < 16)
++      return false;
++
++   if (nir_src_is_const(intrin->src[1])) {
++      uint32_t offset =
++         (nir_src_as_uint(intrin->src[1]) << nir_intrinsic_offset_shift(intrin)) +
++         nir_intrinsic_base(intrin);
++      if ((offset & 3) != 0 ||
++          ((nir_intrinsic_align_offset(intrin) - offset) & 15) != 0)
++         return false;
++   } else if (nir_intrinsic_align_offset(intrin) % 16 != 0) {
++      return false;
++   }
++
+    enum gl_access_qualifier access = nir_intrinsic_access(intrin);
+    return (access & ACCESS_NON_WRITEABLE) && (access & ACCESS_CAN_SPECULATE);
+ }
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index bfba6ac..5b97197 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -143,6 +143,11 @@ instr_cost(nir_instr *instr, const void *data)
+       case nir_op_vec3:
+       case nir_op_vec4:
+       case nir_op_mov:
++      case nir_op_pack_64_2x32:
++      case nir_op_pack_64_2x32_split:
++      case nir_op_unpack_64_2x32:
++      case nir_op_unpack_64_2x32_split_x:
++      case nir_op_unpack_64_2x32_split_y:
+          return 0;
+ 
+       /* cat1-cat3 */
+@@ -345,6 +350,9 @@ ir3_def_is_rematerializable_for_preamble(nir_def *def,
+          return ir3_nir_is_prefetchable(intrin) &&
+             ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa,
+                                                      preamble_defs);
++      case nir_intrinsic_load_const_ir3:
++         return ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa,
++                                                         preamble_defs);
+       case nir_intrinsic_load_preamble:
+          return !!preamble_defs;
+       default:
+@@ -839,7 +847,23 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+           * default block to insert rematerialized defs as the preamble's start
+           * block.
+           */
+-         b = nir_builder_at(nir_before_impl(preamble));
++         /* Position the default cursor in the preamble's start block right
++          * after any ldg.k/ldc.k constant copies so start-block dominance is
++          * preserved while rematerialized reads stay after those copies.
++          */
++         nir_block *start_block = nir_start_block(preamble);
++         nir_instr *last_copy = NULL;
++         nir_foreach_instr (preamble_instr, start_block) {
++            if (preamble_instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_op op =
++                  nir_instr_as_intrinsic(preamble_instr)->intrinsic;
++               if (op == nir_intrinsic_copy_global_to_uniform_ir3 ||
++                   op == nir_intrinsic_copy_ubo_to_uniform_ir3)
++                  last_copy = preamble_instr;
++            }
++         }
++         b = last_copy ? nir_builder_at(nir_after_instr(last_copy))
++                       : nir_builder_at(nir_before_impl(preamble));
+ 
+          /* Materialize descriptors for the prefetch. Note that we deduplicate
+           * descriptors so that we don't blow our budget when repeatedly loading
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index 732970f..903fe87 100644
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -631,6 +631,12 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+    struct util_dynarray inputs;
+    util_dynarray_init(&inputs, ctx->dag);
+ 
++   /* Track preamble constant writes (stc/ldg.k/ldc.k) so post-RA scheduling
++    * cannot hoist constant reads or overlapping constant writes above them.
++    */
++   struct util_dynarray const_writes;
++   util_dynarray_init(&const_writes, ctx->dag);
++
+    /*
+     * Normal srcs won't be in SSA at this point, those are dealt with in
+     * calculate_forward_deps() and calculate_reverse_deps().  But we still
+@@ -657,6 +663,37 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+          dag_add_edge_max_data(&sn->dag, &n->dag, 0);
+       }
+ 
++      foreach_src (reg, instr) {
++         if (!(reg->flags & IR3_REG_CONST))
++            continue;
++         util_dynarray_foreach (&const_writes, struct ir3_instruction *, cwp) {
++            struct ir3_instruction *cw = *cwp;
++            unsigned start = cw->cat6.dst_offset;
++            unsigned size = cw->opc == OPC_STC ? cw->cat6.iim_val : cw->cat6.iim_val * 4;
++            if ((reg->flags & IR3_REG_RELATIV) ||
++                (reg->num >= start && reg->num < start + size)) {
++               struct ir3_postsched_node *cwn = cw->data;
++               dag_add_edge_max_data(&cwn->dag, &n->dag, 0);
++            }
++         }
++      }
++
++      if (instr->opc == OPC_STC || instr->opc == OPC_LDG_K ||
++          instr->opc == OPC_LDC_K) {
++         unsigned n_start = instr->cat6.dst_offset;
++         unsigned n_size = instr->opc == OPC_STC ? instr->cat6.iim_val : instr->cat6.iim_val * 4;
++         util_dynarray_foreach (&const_writes, struct ir3_instruction *, cwp) {
++            struct ir3_instruction *cw = *cwp;
++            unsigned start = cw->cat6.dst_offset;
++            unsigned size = cw->opc == OPC_STC ? cw->cat6.iim_val : cw->cat6.iim_val * 4;
++            if (n_start < start + size && start < n_start + n_size) {
++               struct ir3_postsched_node *cwn = cw->data;
++               dag_add_edge_max_data(&cwn->dag, &n->dag, 0);
++            }
++         }
++         util_dynarray_append(&const_writes, instr);
++      }
++
+       if (is_input(instr)) {
+          util_dynarray_append(&inputs, instr);
+       } else if (is_kill_or_demote(instr)) {
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index f8c6545..155677b 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -1506,7 +1506,8 @@ add_const_deps(struct ir3_block *block, struct ir3_instruction *stc)
+ {
+    bool progress = false;
+    unsigned const_start = stc->cat6.dst_offset;
+-   unsigned const_end = const_start + stc->cat6.iim_val;
++   unsigned const_size = stc->opc == OPC_STC ? stc->cat6.iim_val : stc->cat6.iim_val * 4;
++   unsigned const_end = const_start + const_size;
+ 
+    foreach_instr_from (instr, stc, &block->instr_list) {
+       foreach_src (src, instr) {
+@@ -1545,7 +1546,8 @@ ir3_sched_add_deps(struct ir3 *ir)
+             progress = true;
+          }
+ 
+-         if (instr->opc == OPC_STC) {
++         if (instr->opc == OPC_STC || instr->opc == OPC_LDG_K ||
++             instr->opc == OPC_LDC_K) {
+             progress |= add_const_deps(block, instr);
+          }
+       }
