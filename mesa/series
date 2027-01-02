@@ -66,3 +66,4 @@
 0068-tu-autotune-Do-not-charge-pixel-bandwidth-for-UBWC-c.patch
 0069-ir3-Batch-independent-texture-fetches-and-guard-if-c.patch
 0070-ir3-merge_regs-Do-not-go-through-a-whole-set-for-eac.patch
+0075-ir3-Support-clustered-inclusive-and-exclusive-scans.patch

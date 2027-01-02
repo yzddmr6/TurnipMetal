@@ -64,7 +64,13 @@ struct Waves {
         case nir_intrinsic_reduce:
             if (!nir_intrinsic_cluster_size(i)) nir_intrinsic_set_cluster_size(i, threads);
             return nullptr;
-        case nir_intrinsic_inclusive_scan: case nir_intrinsic_exclusive_scan: return apart([&](unsigned) { return again(); });
+        case nir_intrinsic_inclusive_scan:
+        case nir_intrinsic_exclusive_scan:
+            if (threads >= 8 && i->def.bit_size < 64 && i->def.num_components == 1) {
+                if (!nir_intrinsic_cluster_size(i)) nir_intrinsic_set_cluster_size(i, threads);
+                return nullptr;
+            }
+            return apart([&](unsigned) { return again(); });
         default: return nullptr;                       // among them quads, and shuffles whose other lane is undefined outside the simdgroup
         }
     }

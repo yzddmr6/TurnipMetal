@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: scmmm <1354566808@qq.com>
+Date: Sat, 2 Jan 2027 02:10:00 +0800
+Subject: [PATCH] ir3: Support clustered inclusive and exclusive scans
+
+Allow CLUSTER_SIZE on nir_intrinsic_inclusive_scan and
+nir_intrinsic_exclusive_scan so 32-thread simdgroups split inside a
+64-lane Adreno wave execute the 8-lane brcst.active prefix pass once
+across the full wave instead of twice inside divergent branches.
+---
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -651,9 +651,9 @@
+ intrinsic("reduce", src_comp=[0], dest_comp=0, bit_sizes=src0,
+           indices=[REDUCTION_OP, CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+ intrinsic("inclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
+-          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
++          indices=[REDUCTION_OP, CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+ intrinsic("exclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
+-          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
++          indices=[REDUCTION_OP, CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+ 
+ # AMD shader ballot operations
+ intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -628,6 +628,42 @@
+ }
+ 
+ static nir_def *
++inclusive_scan_clusters(nir_builder *b, nir_op op, nir_def *val)
++{
++   return nir_inclusive_scan_clusters_ir3(b, val, .reduction_op = op);
++}
++
++static nir_def *
++foreach_cluster_exclusive(nir_builder *b, nir_op op, nir_def *inclusive,
++                          nir_def *exclusive, unsigned cluster_size)
++{
++   nir_def *id = nir_load_subgroup_invocation(b);
++   nir_def *cluster_size_imm = nir_imm_int(b, cluster_size);
++   nir_variable *cur_cluster_end_var =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "cur_cluster_end");
++   nir_store_var(b, cur_cluster_end_var, cluster_size_imm, 1);
++   nir_variable *cluster_val_var = nir_local_variable_create(
++      b->impl, glsl_type_for_def(exclusive), "cluster_val");
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *cur_cluster_end = nir_load_var(b, cur_cluster_end_var);
++      nir_def *in_cur_cluster = nir_ult(b, id, cur_cluster_end);
++      nir_if *nif = nir_push_if(b, in_cur_cluster);
++      {
++         nir_def *scanned = nir_exclusive_scan_clusters_ir3(
++            b, inclusive, exclusive, .reduction_op = op);
++         nir_store_var(b, cluster_val_var, scanned, 1);
++         nir_jump(b, nir_jump_break);
++      }
++      nir_pop_if(b, nif);
++      nir_store_var(b, cur_cluster_end_var,
++                    nir_iadd(b, cur_cluster_end, cluster_size_imm), 1);
++   }
++   nir_pop_loop(b, loop);
++   return nir_load_var(b, cluster_val_var);
++}
++
++static nir_def *
+ lower_scan_reduce(struct nir_builder *b, nir_instr *instr, void *data)
+ {
+    struct ir3_shader_variant *v = data;
+@@ -656,8 +692,7 @@
+    /* Should have been lowered by nir_lower_subgroups. */
+    assert(cluster_size != 1);
+ 
+-   /* Only clustered reduce operations are supported. */
+-   assert(intrin->intrinsic == nir_intrinsic_reduce || !clustered);
++   /* Clustered reduce and scan operations are supported. */
+ 
+    unsigned max_brcst_cluster_size = clustered ? MIN2(cluster_size, 8) : 8;
+ 
+@@ -692,10 +727,20 @@
+                                 reduce_clusters);
+       }
+    case nir_intrinsic_inclusive_scan:
+-      return nir_inclusive_scan_clusters_ir3(b, inclusive, .reduction_op = op);
++      if (!clustered || cluster_size >= subgroup_size)
++         return nir_inclusive_scan_clusters_ir3(b, inclusive, .reduction_op = op);
++      if (cluster_size <= 8)
++         return inclusive;
++      return foreach_cluster(b, op, inclusive, cluster_size,
++                             inclusive_scan_clusters);
+    case nir_intrinsic_exclusive_scan:
+-      return nir_exclusive_scan_clusters_ir3(b, inclusive, exclusive,
+-                                             .reduction_op = op);
++      if (!clustered || cluster_size >= subgroup_size)
++         return nir_exclusive_scan_clusters_ir3(b, inclusive, exclusive,
++                                                .reduction_op = op);
++      if (cluster_size <= 8)
++         return exclusive;
++      return foreach_cluster_exclusive(b, op, inclusive, exclusive,
++                                       cluster_size);
+    default:
+       UNREACHABLE("filtered intrinsic");
+    }
+@@ -718,15 +763,14 @@
+ 
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_reduce:
++   case nir_intrinsic_inclusive_scan:
++   case nir_intrinsic_exclusive_scan:
+       if (nir_intrinsic_cluster_size(intrin) == 1) {
+          return true;
+       }
+       if (nir_intrinsic_cluster_size(intrin) > 0 && !compiler->info->props.has_getfiberid) {
+          return true;
+       }
+-      FALLTHROUGH;
+-   case nir_intrinsic_inclusive_scan:
+-   case nir_intrinsic_exclusive_scan:
+       switch (nir_intrinsic_reduction_op(intrin)) {
+       case nir_op_imul:
+       case nir_op_imin:

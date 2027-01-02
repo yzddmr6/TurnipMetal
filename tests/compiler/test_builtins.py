@@ -963,6 +963,16 @@ declare void @air.atomic.global.min.u.i64(ptr addrspace(1), i64, i32, i32, i1)
         self.assertEqual(any_, [0, 1, 1])
         self.assertEqual(all_, [0, 0, 1])
 
+    def test_simd_prefix_scans_share_brcst_across_wave(self):
+        """A 32-thread simdgroup prefix scan in a 64-lane wave runs the 8-lane brcst.active chain once."""
+        import test_stages
+        for fn in ('simd_prefix_inclusive_sum.s.i32', 'simd_prefix_exclusive_sum.s.i32'):
+            code = test_stages.machine_code(
+                f'declare i32 @air.{fn}(i32)\n' + air.kernel(f'%r0 = call i32 @air.{fn}(i32 %x0)', ['i32'], ['i32'])
+            ).split('Native code')[1]
+            with self.subTest(fn):
+                self.assertEqual(3, code.count('brcst.active'))
+
     def test_a_shuffle_from_a_constant_lane_is_a_broadcast(self):
         """Not only by its result: the GPU goes through the lanes one after the other for a shuffle."""
         for t in ('i32', 'half', '<4 x float>'):
