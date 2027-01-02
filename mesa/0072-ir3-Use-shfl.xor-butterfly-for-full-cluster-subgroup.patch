@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <wuyi-levard@users.noreply.github.com>
+Date: Fri, 2 Jan 2027 16:45:00 +0800
+Subject: [PATCH] ir3: Use shfl.xor butterfly for full-cluster subgroup reductions
+
+On Adreno 6xx/7xx/8xx with shfl, lowering clustered nir_intrinsic_reduce
+(such as Metal 32-lane simd_sum/simd_min/simd_max on a 64-lane wave) via
+three serial brcst.active (cat5, (sy)) plus foreach_cluster(reduce_clusters)
+emits two branches and two getlast.w8/getone loops per reduction. Shaders
+with many reductions (e.g. MetalFX frame interpolation optical flow) suffer
+severe (sy) stall serialization and L1 instruction cache thrashing.
+
+When all active clusters in the wave are full (checked once per contiguous
+basic-block span via ballot(true) / movmsk), lower eligible 16/32-bit
+reductions in the span with a branchless shfl.xor (cat6, (ss)) butterfly
+that executes all clusters in parallel without brcst.active or getlast.w8
+loops. Partial or divergent waves fall through to the existing
+brcst.active + foreach_cluster path (with foreach_cluster left unrolled-off
+in the cold fallback to keep binary size down).
+
+Break spans at bindless_resource_ir3 so texture/image handles never become
+phis, and run nir_lower_64bit_phis after ir3_nir_opt_subgroups so 64-bit
+live-out phis created by span specialization are lowered to 32-bit pairs.
+---
+diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
+index c354289..5a07a78 100644
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -5,7 +5,11 @@
+ 
+ #include "ir3.h"
+ #include "ir3_nir.h"
++#include "compiler/nir/nir_control_flow.h"
++#include "util/hash_table.h"
+ #include "util/ralloc.h"
++#include "util/set.h"
++#include "util/u_dynarray.h"
+ 
+ /* Lower several macro-instructions needed for shader subgroup support that
+  * must be turned into if statements. We do this after RA and post-RA
+@@ -572,7 +576,8 @@ typedef nir_def *(*reduce_cluster)(nir_builder *, nir_op, nir_def *);
+  */
+ static nir_def *
+ foreach_cluster(nir_builder *b, nir_op op, nir_def *inclusive,
+-                unsigned cluster_size, reduce_cluster reduce)
++                unsigned cluster_size, reduce_cluster reduce,
++                bool dont_unroll)
+ {
+    nir_def *id = nir_load_subgroup_invocation(b);
+    nir_def *cluster_size_imm = nir_imm_int(b, cluster_size);
+@@ -594,6 +599,8 @@ foreach_cluster(nir_builder *b, nir_op op, nir_def *inclusive,
+       b->impl, glsl_type_for_def(inclusive), "cluster_val");
+ 
+    nir_loop *loop = nir_push_loop(b);
++   if (dont_unroll)
++      loop->control = nir_loop_control_dont_unroll;
+    {
+       nir_def *cur_cluster_end = nir_load_var(b, cur_cluster_end_var);
+       nir_def *in_cur_cluster = nir_ult(b, id, cur_cluster_end);
+@@ -627,10 +634,16 @@ reduce_clusters(nir_builder *b, nir_op op, nir_def *val)
+    return nir_reduce_clusters_ir3(b, val, .reduction_op = op);
+ }
+ 
++struct lower_scan_reduce_ctx {
++   struct ir3_shader_variant *v;
++   bool dont_unroll_foreach;
++};
++
+ static nir_def *
+ lower_scan_reduce(struct nir_builder *b, nir_instr *instr, void *data)
+ {
+-   struct ir3_shader_variant *v = data;
++   const struct lower_scan_reduce_ctx *ctx = data;
++   struct ir3_shader_variant *v = ctx->v;
+ 
+    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+    unsigned bit_size = intrin->def.bit_size;
+@@ -684,12 +697,13 @@ lower_scan_reduce(struct nir_builder *b, nir_instr *instr, void *data)
+           * maximum brcst cluster size (8) we can simply iterate the clusters
+           * and read the value from their last fibers.
+           */
+-         return foreach_cluster(b, op, inclusive, cluster_size, read_last);
++         return foreach_cluster(b, op, inclusive, cluster_size, read_last,
++                                ctx->dont_unroll_foreach);
+       } else {
+          /* For larger clusters, we do a normal reduction for every cluster.
+           */
+          return foreach_cluster(b, op, inclusive, cluster_size,
+-                                reduce_clusters);
++                                reduce_clusters, ctx->dont_unroll_foreach);
+       }
+    case nir_intrinsic_inclusive_scan:
+       return nir_inclusive_scan_clusters_ir3(b, inclusive, .reduction_op = op);
+@@ -701,14 +715,336 @@ lower_scan_reduce(struct nir_builder *b, nir_instr *instr, void *data)
+    }
+ }
+ 
++static unsigned
++effective_reduce_cluster(const nir_intrinsic_instr *intrin,
++                         unsigned raw_subgroup_size,
++                         unsigned max_subgroup_size)
++{
++   unsigned cluster_size = nir_intrinsic_has_cluster_size(intrin)
++                              ? nir_intrinsic_cluster_size(intrin)
++                              : 0;
++   unsigned subgroup_size =
++      raw_subgroup_size ? raw_subgroup_size : max_subgroup_size;
++   if (cluster_size == 0)
++      return raw_subgroup_size ? subgroup_size : 0;
++   return MIN2(cluster_size, subgroup_size);
++}
++
++static bool
++is_shfl_reduce_candidate(const nir_instr *instr,
++                         const struct ir3_shader_variant *v,
++                         unsigned raw_subgroup_size,
++                         unsigned max_subgroup_size, unsigned *out_cluster)
++{
++   if (!v->compiler->has_shfl || instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++   if (intrin->intrinsic != nir_intrinsic_reduce)
++      return false;
++   if (intrin->def.num_components != 1)
++      return false;
++   if (intrin->def.bit_size != 16 && intrin->def.bit_size != 32)
++      return false;
++
++   unsigned eff =
++      effective_reduce_cluster(intrin, raw_subgroup_size, max_subgroup_size);
++   if (eff < 2 || eff > 64 || !util_is_power_of_two_nonzero(eff))
++      return false;
++
++   if (out_cluster)
++      *out_cluster = eff;
++   return true;
++}
++
++static bool
++instr_breaks_shfl_span(const nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_phi:
++   case nir_instr_type_jump:
++   case nir_instr_type_call:
++   case nir_instr_type_cmat_call:
++   case nir_instr_type_deref:
++      return true;
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_barrier:
++         return nir_intrinsic_execution_scope(intr) > SCOPE_SUBGROUP;
++      case nir_intrinsic_bindless_resource_ir3:
++      case nir_intrinsic_demote:
++      case nir_intrinsic_demote_if:
++      case nir_intrinsic_terminate:
++      case nir_intrinsic_terminate_if:
++      case nir_intrinsic_emit_vertex:
++      case nir_intrinsic_emit_vertex_with_counter:
++      case nir_intrinsic_end_primitive:
++      case nir_intrinsic_end_primitive_with_counter:
++      case nir_intrinsic_launch_mesh_workgroups:
++      case nir_intrinsic_launch_mesh_workgroups_with_payload_deref:
++      case nir_intrinsic_set_vertex_and_primitive_count:
++      case nir_intrinsic_preamble_start_ir3:
++      case nir_intrinsic_preamble_end_ir3:
++         return true;
++      default:
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++build_clusters_full_cond(nir_builder *b, unsigned max_subgroup_size,
++                         bool need_64)
++{
++   unsigned components = MAX2(1, max_subgroup_size / 32);
++   nir_def *ballot = nir_ballot(b, components, 32, nir_imm_true(b));
++   nir_def *all_full = nir_imm_true(b);
++
++   if (need_64) {
++      assert(components >= 2 && (components % 2) == 0);
++      for (unsigned i = 0; i < components; i += 2) {
++         nir_def *w0 = nir_channel(b, ballot, i);
++         nir_def *w1 = nir_channel(b, ballot, i + 1);
++         nir_def *pair_ok = nir_iand(
++            b, nir_ieq(b, w0, w1), nir_ule_imm(b, nir_iadd_imm(b, w0, 1), 1));
++         all_full = nir_iand(b, all_full, pair_ok);
++      }
++   } else {
++      for (unsigned i = 0; i < components; i++) {
++         nir_def *w = nir_channel(b, ballot, i);
++         /* True iff w == 0 || w == 0xffffffff (every 32-lane half empty or full). */
++         nir_def *word_ok = nir_ule_imm(b, nir_iadd_imm(b, w, 1), 1);
++         all_full = nir_iand(b, all_full, word_ok);
++      }
++   }
++
++   return all_full;
++}
++
++static nir_def *
++lookup_remap_def(struct hash_table *remap, nir_def *def)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(remap, def);
++   return entry ? (nir_def *)entry->data : def;
++}
++
++struct shfl_reduce_span {
++   nir_instr *first;
++   nir_instr *last;
++   bool need_64;
++};
++
++static void
++specialize_shfl_reduce_span(nir_builder *b, struct shfl_reduce_span span,
++                            const struct ir3_shader_variant *v,
++                            unsigned raw_subgroup_size,
++                            unsigned max_subgroup_size)
++{
++   struct util_dynarray instrs = UTIL_DYNARRAY_INIT;
++   struct set *in_span = _mesa_pointer_set_create(NULL);
++
++   for (nir_instr *instr = span.first;; instr = nir_instr_next(instr)) {
++      util_dynarray_append_typed(&instrs, nir_instr *, instr);
++      _mesa_set_add(in_span, instr);
++      if (instr == span.last)
++         break;
++   }
++
++   struct util_dynarray live_outs = UTIL_DYNARRAY_INIT;
++   util_dynarray_foreach (&instrs, nir_instr *, ip) {
++      nir_def *def = nir_instr_def(*ip);
++      if (!def)
++         continue;
++      bool used_outside = false;
++      nir_foreach_use_including_if (src, def) {
++         if (nir_src_is_if(src) ||
++             !_mesa_set_search(in_span, nir_src_use_instr(src))) {
++            used_outside = true;
++            break;
++         }
++      }
++      if (used_outside)
++         util_dynarray_append_typed(&live_outs, nir_def *, def);
++   }
++
++   b->cursor = nir_before_instr(span.first);
++   nir_def *cond =
++      build_clusters_full_cond(b, max_subgroup_size, span.need_64);
++   nir_if *nif = nir_push_if(b, cond);
++
++   /* Fast path: every active cluster is full, so a branchless shfl.xor
++    * butterfly reduces all clusters in parallel without brcst.active or
++    * getlast.w8 loops.
++    */
++   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
++   util_dynarray_foreach (&instrs, nir_instr *, ip) {
++      nir_instr *instr = *ip;
++      unsigned eff = 0;
++      if (is_shfl_reduce_candidate(instr, v, raw_subgroup_size,
++                                   max_subgroup_size, &eff)) {
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         nir_def *val = lookup_remap_def(remap, intrin->src[0].ssa);
++         nir_op op = nir_intrinsic_reduction_op(intrin);
++         for (unsigned stride = 1; stride < eff; stride *= 2) {
++            nir_def *peer =
++               nir_shuffle_xor_uniform_ir3(b, val, nir_imm_int(b, stride));
++            val = nir_build_alu2(b, op, val, peer);
++         }
++         _mesa_hash_table_insert(remap, &intrin->def, val);
++      } else {
++         nir_instr *clone = nir_instr_clone_deep(b->shader, instr, remap);
++         nir_builder_instr_insert(b, clone);
++      }
++   }
++
++   struct util_dynarray fast_defs = UTIL_DYNARRAY_INIT;
++   util_dynarray_foreach (&live_outs, nir_def *, dp) {
++      nir_def *fast = lookup_remap_def(remap, *dp);
++      util_dynarray_append_typed(&fast_defs, nir_def *, fast);
++   }
++   _mesa_hash_table_destroy(remap, NULL);
++
++   /* Fallback path: keep the original instructions for partial or divergent
++    * waves, where lower_scan_reduce handles arbitrary active masks.
++    */
++   nir_push_else(b, nif);
++   util_dynarray_foreach (&instrs, nir_instr *, ip) {
++      nir_instr_move(b->cursor, *ip);
++      b->cursor = nir_after_instr(*ip);
++   }
++
++   nir_pop_if(b, nif);
++
++   unsigned num_outs = util_dynarray_num_elements(&live_outs, nir_def *);
++   for (unsigned i = 0; i < num_outs; i++) {
++      nir_def *orig_def = *util_dynarray_element(&live_outs, nir_def *, i);
++      nir_def *fast_def = *util_dynarray_element(&fast_defs, nir_def *, i);
++      nir_def *merged = nir_if_phi(b, fast_def, orig_def);
++      nir_foreach_use_including_if_safe (src, orig_def) {
++         if (nir_src_is_if(src) ||
++             (nir_src_use_instr(src) != nir_def_instr(merged) &&
++              !_mesa_set_search(in_span, nir_src_use_instr(src)))) {
++            nir_src_rewrite(src, merged);
++         }
++      }
++   }
++
++   util_dynarray_fini(&fast_defs);
++   util_dynarray_fini(&live_outs);
++   _mesa_set_destroy(in_span, NULL);
++   util_dynarray_fini(&instrs);
++}
++
++static bool
++specialize_shfl_reduces(nir_shader *nir, const struct ir3_shader_variant *v)
++{
++   if (!v->compiler->has_shfl)
++      return false;
++
++   unsigned raw_subgroup_size = 0, max_subgroup_size = 0;
++   ir3_shader_get_subgroup_size(v->compiler, &v->shader_options, v->type,
++                                &raw_subgroup_size, &max_subgroup_size);
++
++   /* Splitting two reductions into separate spans adds a movmsk + compare +
++    * branch/jump guard (~6 instrs) and inserts a ~25-instruction fallback
++    * block between the two fast paths. Merging gaps up to that ~32-instruction
++    * split cost keeps consecutive reductions contiguous without duplicating
++    * long unrelated stretches of a block.
++    */
++   const unsigned max_gap_instrs = 32;
++   bool progress = false;
++
++   nir_foreach_function_impl (impl, nir) {
++      struct util_dynarray blocks = UTIL_DYNARRAY_INIT;
++      nir_foreach_block (block, impl)
++         util_dynarray_append_typed(&blocks, nir_block *, block);
++
++      nir_builder b = nir_builder_create(impl);
++      bool impl_progress = false;
++
++      util_dynarray_foreach (&blocks, nir_block *, bp) {
++         nir_block *block = *bp;
++         struct util_dynarray spans = UTIL_DYNARRAY_INIT;
++         struct shfl_reduce_span cur = {0};
++         unsigned gap = 0;
++
++         nir_foreach_instr (instr, block) {
++            if (instr_breaks_shfl_span(instr)) {
++               if (cur.first) {
++                  util_dynarray_append_typed(&spans, struct shfl_reduce_span,
++                                             cur);
++                  cur = (struct shfl_reduce_span){0};
++               }
++               continue;
++            }
++
++            unsigned eff = 0;
++            if (is_shfl_reduce_candidate(instr, v, raw_subgroup_size,
++                                         max_subgroup_size, &eff)) {
++               bool need_64 = (eff == 64);
++               if (cur.first && cur.need_64 == need_64 &&
++                   gap <= max_gap_instrs) {
++                  cur.last = instr;
++                  gap = 0;
++               } else {
++                  if (cur.first)
++                     util_dynarray_append_typed(&spans,
++                                                struct shfl_reduce_span, cur);
++                  cur = (struct shfl_reduce_span){
++                     .first = instr,
++                     .last = instr,
++                     .need_64 = need_64,
++                  };
++                  gap = 0;
++               }
++            } else if (cur.first && instr->type != nir_instr_type_load_const &&
++                       instr->type != nir_instr_type_undef) {
++               gap++;
++            }
++         }
++
++         if (cur.first)
++            util_dynarray_append_typed(&spans, struct shfl_reduce_span, cur);
++
++         unsigned num_spans =
++            util_dynarray_num_elements(&spans, struct shfl_reduce_span);
++         for (int i = (int)num_spans - 1; i >= 0; i--) {
++            struct shfl_reduce_span span =
++               *util_dynarray_element(&spans, struct shfl_reduce_span, i);
++            specialize_shfl_reduce_span(&b, span, v, raw_subgroup_size,
++                                        max_subgroup_size);
++            impl_progress = true;
++         }
++
++         util_dynarray_fini(&spans);
++      }
++
++      util_dynarray_fini(&blocks);
++      nir_progress(impl_progress, impl, nir_metadata_none);
++      progress |= impl_progress;
++   }
++
++   return progress;
++}
++
+ bool
+ ir3_nir_opt_subgroups(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+    if (!v->compiler->info->props.has_getfiberid)
+       return false;
+ 
+-   return nir_shader_lower_instructions(nir, filter_scan_reduce,
+-                                        lower_scan_reduce, v);
++   bool specialized = specialize_shfl_reduces(nir, v);
++   struct lower_scan_reduce_ctx ctx = {
++      .v = v,
++      .dont_unroll_foreach = specialized,
++   };
++   bool lowered = nir_shader_lower_instructions(nir, filter_scan_reduce,
++                                                lower_scan_reduce, &ctx);
++   return specialized || lowered;
+ }
+ 
+ bool
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index fc6341d..9a351b4 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1671,9 +1671,9 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+    progress |= OPT(s, ir3_nir_lower_64b_image);
+    progress |= OPT(s, nir_lower_int64);
+    progress |= OPT(s, nir_lower_alu);
+-   progress |= OPT(s, nir_lower_64bit_phis);
+ 
+    progress |= OPT(s, ir3_nir_opt_subgroups, so);
++   progress |= OPT(s, nir_lower_64bit_phis);
+ 
+    if (so->compiler->options.lower_draw_id)
+       progress |= OPT(s, ir3_nir_lower_draw_id);
