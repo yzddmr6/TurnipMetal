@@ -190,7 +190,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
-| Sparse depth and stencil textures | 🟡 | Depth32Float works. Depth32Float_Stencil8 is refused; Stencil8 and Depth16Unorm have no case. | | `sparse.drawn`, `sparse.sizes` |
+| Sparse depth and stencil textures | 🟡 | Depth16Unorm, Depth32Float and Stencil8 work; Depth32Float_Stencil8 is refused. | | `sparse.drawn`, `sparse.depth-and-stencil`, `sparse.sizes` |
 | Lossy texture compression | ⬜ | The texture is made without loss: the picture is right, the memory is not saved. | | |
 | SIMD shift and fill | ✅ | | | `simdgroups.every-function` |
 | Query texture LOD | ✅ | | | `capability.level-queries` |

@@ -146,7 +146,7 @@ apple7 = [
 ]
 
 apple8 = [
-  { name = "Sparse depth and stencil textures", status = "partial", cases = ["sparse.drawn", "sparse.sizes"], en = "Depth32Float works. Depth32Float_Stencil8 is refused; Stencil8 and Depth16Unorm have no case.", zh = "Depth32Float 可用；Depth32Float_Stencil8 不支持；Stencil8 和 Depth16Unorm 没有用例。" },
+  { name = "Sparse depth and stencil textures", status = "partial", cases = ["sparse.drawn", "sparse.depth-and-stencil", "sparse.sizes"], en = "Depth16Unorm, Depth32Float and Stencil8 work; Depth32Float_Stencil8 is refused.", zh = "Depth16Unorm、Depth32Float 和 Stencil8 可用；Depth32Float_Stencil8 不支持。" },
   { name = "Lossy texture compression", status = "missing", en = "The texture is made without loss: the picture is right, the memory is not saved.", zh = "贴图按无损创建：画面正确，但不省内存。" },
   { name = "SIMD shift and fill", status = "tested", cases = ["simdgroups.every-function"] },
   { name = "Query texture LOD", status = "tested", cases = ["capability.level-queries"] },

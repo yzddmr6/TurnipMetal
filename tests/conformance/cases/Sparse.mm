@@ -86,8 +86,9 @@ void expectNumbers(id<MTLTexture> image, MTLSize tile, uint32_t seed, NSString *
 CASE("sparse.sizes") {
     id<MTLHeap> heap = sparseHeap(8);
     const std::pair<MTLPixelFormat, NSUInteger> formats[] = {
-        {MTLPixelFormatR8Unorm, 1},     {MTLPixelFormatRG8Unorm, 2},     {MTLPixelFormatRGBA8Unorm, 4},
-        {MTLPixelFormatRGBA16Float, 8}, {MTLPixelFormatRGBA32Float, 16}, {MTLPixelFormatDepth32Float, 4},
+        {MTLPixelFormatR8Unorm, 1},      {MTLPixelFormatRG8Unorm, 2},    {MTLPixelFormatRGBA8Unorm, 4},
+        {MTLPixelFormatRGBA16Float, 8},  {MTLPixelFormatRGBA32Float, 16}, {MTLPixelFormatDepth16Unorm, 2},
+        {MTLPixelFormatDepth32Float, 4}, {MTLPixelFormatStencil8, 1},
     };
     const std::pair<MTLSparsePageSize, NSUInteger> pages[] = {
         {MTLSparsePageSize16, 16384}, {MTLSparsePageSize64, 65536}, {MTLSparsePageSize256, 262144}};
@@ -396,6 +397,89 @@ kernel void run(texture2d_ms<float> image [[texture(0)]], device float4 *out [[b
     const Color *first = contents<Color>(out);
     expectPixels({first, first + 256 * 256}, 256, @"samples",
                  ^Color(int x, int y) { return has(samplesTile, MTLRegionMake2D(1, 1, 2, 1), x, y) ? Color{1, 0, 1, 1} : Color{}; });
+}
+
+CASE("sparse.depth-and-stencil") {
+    // Depth16Unorm and Stencil8 sparse attachments, drawn in separate passes with partially mapped tiles.
+    id<MTLHeap> heap = sparseHeap(64);
+    MTLTextureDescriptor *depthDesc = textureDescriptor(MTLPixelFormatDepth16Unorm, 256, 256, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    MTLTextureDescriptor *stencilDesc = textureDescriptor(MTLPixelFormatStencil8, 256, 256, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> color = target(256, 256, MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> depth16 = sparse(heap, depthDesc), stencil8 = sparse(heap, stencilDesc);
+    const MTLSize depthTile = tileOf(depthDesc), stencilTile = tileOf(stencilDesc);
+    const MTLRegion depthMapped = MTLRegionMake2D(0, 1, 2, 1), stencilMapped = MTLRegionMake2D(1, 0, 1, 2);
+    map(depth16, depthMapped);
+    map(stencil8, stencilMapped);
+
+    NSString *source = @R"metal(
+vertex float4 v(uint i [[vertex_id]]) { return cover(i, 0.25); }
+fragment float4 f() { return float4(1, 0, 0, 1); }
+)metal";
+    id<MTLRenderPipelineState> depthPipe = pipeline(source, ^(MTLRenderPipelineDescriptor *p) {
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        p.depthAttachmentPixelFormat = MTLPixelFormatDepth16Unorm;
+    });
+    id<MTLRenderPipelineState> stencilPipe = pipeline(source, ^(MTLRenderPipelineDescriptor *p) {
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        p.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+    });
+
+    const NSUInteger depthCut = depthTile.height + depthTile.height / 2;
+    render(withDepth(passTo(color), depth16, 1), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:depthPipe];
+        [encoder setDepthStencilState:depthTest(MTLCompareFunctionAlways, true)];
+        [encoder setScissorRect:{0, 0, 256, depthCut}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+
+    MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+    dsd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+    dsd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+    dsd.backFaceStencil = dsd.frontFaceStencil;
+    id<MTLDepthStencilState> writeStencil = [device newDepthStencilStateWithDescriptor:dsd];
+    MTLRenderPassDescriptor *stencilPass = passTo(color);
+    stencilPass.stencilAttachment.texture = stencil8;
+    stencilPass.stencilAttachment.loadAction = MTLLoadActionClear;
+    stencilPass.stencilAttachment.storeAction = MTLStoreActionStore;
+    stencilPass.stencilAttachment.clearStencil = 0x2a;
+    render(stencilPass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:stencilPipe];
+        [encoder setDepthStencilState:writeStencil];
+        [encoder setStencilReferenceValue:0x55];
+        [encoder setScissorRect:{0, 0, 256, 160}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+
+    const auto has = [](MTLSize tile, MTLRegion tiles, int x, int y) {
+        const NSUInteger across = NSUInteger(x) / tile.width, down = NSUInteger(y) / tile.height;
+        return across - tiles.origin.x < tiles.size.width && down - tiles.origin.y < tiles.size.height;
+    };
+    const std::vector<uint16_t> gotDepth = read<uint16_t>(depth16);
+    for (int i = 0; i < 256 * 256; i++) {
+        const int x = i % 256, y = i / 256;
+        const uint16_t got = gotDepth[size_t(i)];
+        if (!has(depthTile, depthMapped, x, y)) {
+            if (got != 0) {
+                mismatch(@"unmapped Depth16Unorm at (%d, %d) is %u, not 0", x, y, got);
+                break;
+            }
+        } else {
+            const uint16_t wanted = NSUInteger(y) < depthCut ? 16384u : 65535u;
+            if (std::abs(int(got) - int(wanted)) > 1) {
+                mismatch(@"Depth16Unorm at (%d, %d) is %u, not %u", x, y, got, wanted);
+                break;
+            }
+        }
+    }
+    const std::vector<uint8_t> gotStencil = read<uint8_t>(stencil8);
+    for (int i = 0; i < 256 * 256; i++) {
+        const int x = i % 256, y = i / 256;
+        const uint8_t wanted = !has(stencilTile, stencilMapped, x, y) ? 0 : y < 160 ? 0x55 : 0x2a;
+        if (gotStencil[size_t(i)] != wanted) {
+            mismatch(@"Stencil8 at (%d, %d) is %#x, not %#x", x, y, gotStencil[size_t(i)], wanted);
+            break;
+        }
+    }
 }
 
 CASE("sparse.asked") {

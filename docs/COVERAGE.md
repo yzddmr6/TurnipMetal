@@ -190,7 +190,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
-| Sparse depth and stencil textures | 🟡 | Depth32Float 可用；Depth32Float_Stencil8 不支持；Stencil8 和 Depth16Unorm 没有用例。 | | `sparse.drawn`、`sparse.sizes` |
+| Sparse depth and stencil textures | 🟡 | Depth16Unorm、Depth32Float 和 Stencil8 可用；Depth32Float_Stencil8 不支持。 | | `sparse.drawn`、`sparse.depth-and-stencil`、`sparse.sizes` |
 | Lossy texture compression | ⬜ | 贴图按无损创建：画面正确，但不省内存。 | | |
 | SIMD shift and fill | ✅ | | | `simdgroups.every-function` |
 | Query texture LOD | ✅ | | | `capability.level-queries` |
