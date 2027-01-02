@@ -284,6 +284,43 @@ call void {store("float")}(<64 x float> %more, ptr addrspace(1) %b3, {SMALL})'''
                                declare('float') + declare_product(*['float'] * 4))
         self.assertEqual([sum(a[40 * i + k] * b[8 * k + j] for k in range(40)) for i in range(8) for j in range(8)], got)
 
+    def test_bits_of_the_two_local_elements(self):
+        values = [-0.0, float('inf'), -1.5, 0.0] + [n / 4 for n in range(-30, 30)]
+        for t in LETTERS:
+            integer = 'i32' if t == 'float' else 'i16'
+            with self.subTest(t=t):
+                _, got, first = self.execute(f'''%m = call <64 x {t}> {load(t)}(ptr addrspace(1) %b0, {SMALL})
+%bits = bitcast <64 x {t}> %m to <64 x {integer}>
+%first = extractelement <64 x {integer}> %bits, i32 0
+store {integer} %first, ptr addrspace(1) %p2
+%base = shl i32 %lane, 1
+br label %loop
+loop:
+%index = phi i32 [ 0, %0 ], [ 1, %loop ]
+%element = extractelement <64 x {integer}> %bits, i32 %index
+%at = add i32 %base, %index
+%out = getelementptr {integer}, ptr addrspace(1) %b1, i32 %at
+store {integer} %element, ptr addrspace(1) %out
+%again = icmp eq i32 %index, 0
+br i1 %again, label %loop, label %done
+done:''', [(t, values), (integer, [0] * 64), (integer, [0] * 32)], declare(t))
+                bits = unpack(integer, pack(t, values))
+                expected = [bits[k] for lane in range(32) for k in places(8, lane)]
+                self.assertEqual(expected, got)
+                self.assertEqual(expected[::2], first)
+
+    def test_matrix_bits_do_not_make_wide_integer_vectors(self):
+        matrix = f'%m = call <64 x float> {load("float")}(ptr addrspace(1) %b0, {SMALL})\n'
+        read = '%bits = bitcast <64 x float> %m to <64 x i32>\n%first = extractelement <64 x i32> %bits, i32 0\n'
+        for use in ('%x = extractelement <64 x i32> %bits, i32 2',
+                    '%x = extractelement <64 x i32> %bits, i32 %x0',
+                    'store <64 x i32> %bits, ptr addrspace(1) %b0',
+                    '%x = add <64 x i32> %bits, %bits',
+                    '%x = bitcast <64 x float> %m to <32 x i64>',
+                    '%x = load <64 x i32>, ptr addrspace(1) %b0'):
+            with self.subTest(use=use), self.assertRaisesRegex(lab.Refused, 'is not supported'):
+                lab.compile(air.assemble(air.kernel(matrix + read + use, ['i32'], [], declare('float'))), lab.COMPUTE)
+
     def test_private_memory(self):
         """Matrices in an array, one lane through a pointer, and lanes that nobody holds."""
         a = whole(1)

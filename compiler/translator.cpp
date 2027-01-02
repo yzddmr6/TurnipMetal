@@ -4,6 +4,7 @@
 #include "precise.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -458,6 +459,16 @@ nir_def *Translator::compare(const llvm::CmpInst &i, nir_def *x, nir_def *y) {
 
 Value Translator::instruction(const llvm::Instruction &i) {
     auto *t = i.getType();
+    // AIR may inspect a matrix's bits through an integer vector. An equal-width
+    // bitcast preserves lane boundaries. Only the thread's own elements exist.
+    if (auto *cast = dyn_cast<llvm::BitCastInst>(&i); cast && isMatrix(cast->getSrcTy()) && cast->getSrcTy()->getScalarType()->isFloatingPointTy() &&
+        t->getScalarType()->isIntegerTy(cast->getSrcTy()->getScalarSizeInBits())) {
+        const unsigned lanes = glsl_get_vector_elements(type(cast->getSrcTy()));
+        if (llvm::all_of(i.users(), [&](const llvm::User *user) {
+            auto *read = dyn_cast<llvm::ExtractElementInst>(user);
+            return read && llvm::computeKnownBits(read->getIndexOperand(), layout).getMaxValue().ult(lanes);
+        })) t = cast->getSrcTy();
+    }
     if (t->isSized()) type(t);                         // refuses what NIR has no values of
     const unsigned odd = oddWidth(t);
     if ((odd || llvm::any_of(i.operand_values(), [](const llvm::Value *v) { return oddWidth(v->getType()); })) && !takesOddWidths(i))

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "../Gpu.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <functional>
@@ -385,6 +386,29 @@ template <class T> void expectProducts(id<MTLLibrary> functions, NSString *name,
 }
 
 }  // namespace
+
+CASE("simdgroups.matrix-element-bits") {
+    needSimdgroups();
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(device const float *in [[buffer(0)]], device uint *out [[buffer(1)]], uint lane [[thread_index_in_simdgroup]]) {
+    simdgroup_matrix<float, 8, 8> tile;
+    simdgroup_load(tile, in, 8);
+    for (uint i = 0; i < 2; ++i) out[2 * lane + i] = as_type<uint>(tile.thread_elements()[i]);
+}
+)metal");
+    require(state.threadExecutionWidth == 32, @"matrix elements are shared by %lu threads", state.threadExecutionWidth);
+    std::vector<uint32_t> bits;
+    for (uint32_t i = 0; i < 64; ++i) bits.push_back(0x3f800000 + i);  // consecutive floats starting at one
+    id<MTLBuffer> in = buffer(bits), out = buffer(bits.size() * sizeof(uint32_t));
+    dispatch(state, MTLSizeMake(32, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+    });
+    // The assignment of elements to threads is unspecified.
+    uint32_t *got = contents<uint32_t>(out);
+    std::sort(got, got + bits.size());
+    expect(std::equal(bits.begin(), bits.end(), got), @"matrix elements changed when read as bits");
+}
 
 CASE("simdgroups.matrices") {
     needSimdgroups();
