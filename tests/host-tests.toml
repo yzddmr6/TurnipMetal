@@ -117,3 +117,9 @@ run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/build_trees.py"
 name = "available"
 paths = ["tests/available.py", "tools/"]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/available.py"
+
+# Reject undefined ordinary block layouts before computing their rows.
+[[test]]
+name = "texture-layout"
+paths = ["driver/Texture.mm", "driver/Texture+Bytes.mm", "driver/Formats.mm", "tests/texture_layout.py"]
+run = 'python3 tests/texture_layout.py "$OUT"'

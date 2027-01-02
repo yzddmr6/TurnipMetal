@@ -416,7 +416,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     const bool drawn = coded && format != info.format && (shape.usage & written);     // as colours, see showColorsOf:second:
     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;
     const bool flat = shape.type == MTLTextureType2D || (shape.type == MTLTextureType2DArray && shape.layers == 1);
-    const NSUInteger rowBytes = (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes;
+    const NSUInteger rowBytes = texelsPerBlock ? (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes : 0;
     const bool fits = compressed ? shape.width == IOSurfaceGetWidthOfPlane(ref, plane) && shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
                                        isOwnFormat(format, ref)
                                  : pixels.bytesPerRow >= rowBytes && room >= pixels.bytesPerRow * (shape.height - 1) + rowBytes;
@@ -426,7 +426,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     const bool secondFits = drawnApart ? second.bytesPerRow >= secondRowBytes &&
                                              bytesBehind(second.offset, ref) >= second.bytesPerRow * (shape.height - 1) + secondRowBytes
                                        : !drawn || layoutOf(*coded) != adreno::CodedRows::Layout::Planes;
-    if (format == VK_FORMAT_UNDEFINED || !texelBytes || !flat || shape.levels != 1 || shape.samples != 1 || !fits || !secondFits ||
+    if (format == VK_FORMAT_UNDEFINED || !texelBytes || !texelsPerBlock || !flat || shape.levels != 1 || shape.samples != 1 || !fits || !secondFits ||
         (drawn && (info.format == VK_FORMAT_UNDEFINED || compressed))) {
         const uint32_t code = CFSwapInt32HostToBig(IOSurfaceGetPixelFormat(ref));
         logRefusal([NSString stringWithFormat:@"texture over a surface: pixel format %lu, type %lu, usage %#lx, %lux%lu on plane %lu of %zu of "
