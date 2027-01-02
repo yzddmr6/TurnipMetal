@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <wuyi-levard@users.noreply.github.com>
+Date: Fri, 2 Jan 2027 16:45:00 +0800
+Subject: [PATCH] ir3: Keep helper invocations alive for shfl and movs
+
+In fragment shaders with implicit derivatives, ir3_legalize inserts (eq)
+after the last instruction marked IR3_INSTR_NEEDS_HELPERS. instr_mark_helpers()
+marks other subgroup operations (movmsk, brcst.active, quad shuffles, ball,
+bany), but omitted OPC_SHFL (used by simd_shuffle_xor/_up/_down/_rotate_* and
+full-cluster shfl.xor reductions) and OPC_MOVS (used by simd_broadcast and
+constant-index simd_shuffle via nir_read_invocation). Both instructions leave
+their destination unchanged when the source lane is inactive, so killing
+helpers before them corrupts reads from helper lanes.
+
+Mark OPC_SHFL and OPC_MOVS in instr_mark_helpers().
+---
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 98a0a64..f43e687 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1713,6 +1713,8 @@ instr_mark_helpers(struct ir3_compiler *compiler,
+ 
+    switch (instr->opc) {
+    case OPC_MOVMSK:
++   case OPC_MOVS:
++   case OPC_SHFL:
+    case OPC_BRCST_ACTIVE:
+    case OPC_QUAD_SHUFFLE_BRCST:
+    case OPC_QUAD_SHUFFLE_HORIZ:

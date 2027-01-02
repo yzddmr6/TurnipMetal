@@ -347,6 +347,30 @@ fragment float4 f(float4 at [[position]], uint lane [[thread_index_in_simdgroup]
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     });
     expectPixels(image, @"every fragment", ^Color(int, int) { return {1, 1, 1, 32}; });
+
+    // A sample with implicit derivatives followed by shfl/movs alone (no reduction behind them) must keep helper lanes alive until after them.
+    id<MTLTexture> ones = texture(textureDescriptor(MTLPixelFormatR32Float, 8, 8, MTLTextureUsageShaderRead));
+    std::vector<float> fillOnes(64, 1.0f);
+    fill(ones, fillOnes.data(), sizeof(float));
+    id<MTLRenderPipelineState> afterSample = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) {
+    float2 p = id == 0 ? float2(-1, 1) : id == 1 ? float2(1, 1) : float2(-1, -1);
+    return float4(p, 0, 1);
+}
+fragment float4 f(float4 at [[position]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(filter::linear);
+    float v = t.sample(s, at.xy / 64.0f).x;
+    return float4(simd_shuffle_xor(v, 1), simd_broadcast(v, 0), v, 1);
+}
+)metal");
+    render(passTo(image, MTLClearColorMake(0, 0, 0, 0)), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:afterSample];
+        [encoder setFragmentTexture:ones atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    expectPixels(image, @"shuffle and broadcast after sample", ^Color(int x, int y) {
+        return x + y < 64 ? Color{1, 1, 1, 1} : Color{0, 0, 0, 0};
+    });
 }
 
 namespace {
