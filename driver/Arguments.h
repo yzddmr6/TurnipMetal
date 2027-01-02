@@ -5,6 +5,7 @@
 #import "AccelerationStructure.h"
 #import "Buffer.h"
 #import "Pipeline.h"
+#import "StageVersions.h"
 #import "Texture.h"
 #import "metal4/TextureViewPool.h"
 
@@ -15,6 +16,7 @@ struct BoundBuffer {
     AdrenoMemory *__unsafe_unretained _Nullable memory;                 // null when all that is known is its address
     uint32_t stride;                                   // of its elements, when the pipeline leaves that to the encoder
 
+    bool operator==(const BoundBuffer &) const = default;
     uint64_t address() const { return start + offset; }
     uint64_t bytes() const { return offset < length ? length - offset : 0; }
 };
@@ -38,40 +40,42 @@ class StageArguments {
 public:
     // The callers see to it that the objects live, so the table holds plain pointers.
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
-        _version++;
+        setBoundBuffer(buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{}, index);
     }
     void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = {address, bytes, 0, nil, uint32_t(stride)};
-        _version++;
+        setBoundBuffer({address, bytes, 0, nil, uint32_t(stride)}, index);
     }
     void setStructure(AdrenoAccelerationStructure *_Nullable structure, NSUInteger index) {
-        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory} : BoundBuffer{};
-        _version++;
+        setBoundBuffer(structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory, 0} : BoundBuffer{}, index);
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
+        if (_buffers[index].offset == offset) return;
         _buffers[index].offset = offset;
-        _version++;
+        _versions.touchBuffer(unsigned(index), false);
     }
     void setStride(NSUInteger stride, NSUInteger index) {
-        _buffers[index].stride = uint32_t(stride);
-        _version++;
+        const uint32_t wanted = uint32_t(stride);
+        if (_buffers[index].stride == wanted) return;
+        _buffers[index].stride = wanted;
+        _versions.touchBuffer(unsigned(index), false);
     }
-    void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) { setTexture(texture ? texture->_slot : 0, texture, index); }
+    void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) {
+        setBoundTexture({texture ? texture->_slot : 0, false, texture}, index);
+    }
     void setTextureID(MTLResourceID texture, NSUInteger index) {
-        setTexture(uint32_t(texture._impl), nil, index);
-        _textures[index].pooled = texture._impl >> 32 > 1;
+        setBoundTexture({uint32_t(texture._impl), texture._impl >> 32 > 1, nil}, index);
     }
     void setSampler(uint32_t slot, NSUInteger index) {
+        if (_samplers[index] == slot) return;
         _samplers[index] = slot;
-        _version++;
+        _versions.touchSampler();
     }
 
     const BoundBuffer &buffer(unsigned index) const { return _buffers[index]; }
     // The textures the function uses that hold codes.
     uint64_t coded(const shader::Arguments &arguments) const { return _coded & arguments.textures[0]; }
 
-    uint64_t version() const { return _version; }      // another after every change, and never zero
+    const StageVersions &versions() const { return _versions; }
 
     // What a record has besides what is bound, for functions that need it.
     struct Rest {
@@ -146,15 +150,26 @@ private:
         uint32_t slot;
         bool pooled;                                   // see AdrenoTextureViewPool
         AdrenoTexture *__unsafe_unretained _Nullable texture;           // null when all that is known is its slot
+
+        bool operator==(const BoundTexture &) const = default;
     };
 
-    void setTexture(uint32_t slot, AdrenoTexture *_Nullable texture, NSUInteger index) {
-        _textures[index] = {slot, false, texture};
+    void setBoundBuffer(const BoundBuffer &next, NSUInteger index) {
+        if (_buffers[index] == next) return;
+        const bool memoryChanged = _buffers[index].memory != next.memory;
+        _buffers[index] = next;
+        _versions.touchBuffer(unsigned(index), memoryChanged);
+    }
+    void setBoundTexture(const BoundTexture &next, NSUInteger index) {
+        if (_textures[index] == next) return;
+        const bool memoryChanged = _textures[index].texture != next.texture;
+        const uint64_t previousCoded = _coded;
+        _textures[index] = next;
         if (index < 64) {
             const uint64_t bit = uint64_t(1) << index;
-            _coded = texture && texture->_codes ? _coded | bit : _coded & ~bit;
+            _coded = next.texture && next.texture->_codes ? _coded | bit : _coded & ~bit;
         }
-        _version++;
+        _versions.touchTexture(memoryChanged, _coded != previousCoded);
     }
     template <typename Visit> void forEachTexture(const shader::Arguments &arguments, Visit visit) const {
         for (int half = 0; half < 2; half++)
@@ -167,7 +182,8 @@ private:
     BoundBuffer _buffers[31] = {};
     BoundTexture _textures[128] = {};
     uint32_t _samplers[16] = {};
-    uint64_t _coded = 0, _version = 1;
+    uint64_t _coded = 0;
+    StageVersions _versions;
 };
 
 // The table an encoder takes a stage's arguments from, and whether the last record it wrote still holds what is in it.
@@ -176,17 +192,24 @@ public:
     explicit BoundArguments(const StageArguments &table) : _table(&table) {}
     void set(const StageArguments &table) {
         _table = &table;
-        _written = 0;
+        _versions.reset();
     }
     const StageArguments &operator*() const { return *_table; }
     const StageArguments *operator->() const { return _table; }
-    bool changed() const { return _table->version() != _written; }
-    void written() { _written = _table->version(); }
-    void rewrite() { _written = 0; }
+    bool changed() const { return _versions.recordChanged(_table->versions()); }
+    void written() { _versions.recordWritten(_table->versions()); }
+    void rewrite() { _versions.rewriteRecord(); }
+    bool memoryChanged() const { return _versions.memoryChanged(_table->versions()); }
+    void memorySynced() { _versions.memorySynced(_table->versions()); }
+    bool codedChanged() const { return _versions.codedChanged(_table->versions()); }
+    void codedSynced() { _versions.codedSynced(_table->versions()); }
+    bool buffersChanged(uint32_t sourceMask) const { return _versions.buffersChanged(_table->versions(), sourceMask); }
+    void buffersBound(uint32_t sourceMask) { _versions.buffersBound(_table->versions(), sourceMask); }
+    void reset() { _versions.reset(); }
 
 private:
     const StageArguments *_table;
-    uint64_t _written = 0;
+    BoundVersions _versions;
 };
 
 NS_ASSUME_NONNULL_END

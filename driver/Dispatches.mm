@@ -10,6 +10,10 @@ void Dispatches::setPipeline(AdrenoComputePipeline *pipeline) {
     if (pipeline == _pipeline) return;
     _recording.upkeep.retain(pipeline);
     _pipeline = pipeline;
+    _coded = nil;
+    _fitting = nil;
+    _pipelineChanged = true;
+    _cache.invalidateFitting();
     _arguments.rewrite();
 }
 void Dispatches::setBuffer(AdrenoBuffer *buffer, NSUInteger offset, NSUInteger index) {
@@ -17,11 +21,15 @@ void Dispatches::setBuffer(AdrenoBuffer *buffer, NSUInteger offset, NSUInteger i
     arguments.setBuffer(buffer, offset, index);
 }
 void Dispatches::setThreadgroupMemory(NSUInteger bytes, NSUInteger index) {
-    _threadgroupBytes[index] = uint32_t(bytes);
+    const uint32_t wanted = uint32_t(bytes);
+    if (_threadgroupBytes[index] == wanted) return;
+    _threadgroupBytes[index] = wanted;
     _arguments.rewrite();
 }
 void Dispatches::setStageInRegion(const MTLRegion &region) {
-    _grid.region = packed(region);
+    const shader::Region next = packed(region);
+    if (!_region && !_regionMemory && !memcmp(&_grid.region, &next, sizeof next)) return;
+    _grid.region = next;
     _region = 0;
     _regionMemory = nil;
     _arguments.rewrite();
@@ -48,13 +56,15 @@ void Dispatches::push(uint32_t offset, uint64_t address) {
 
 // Puts a dispatch that has USED of the arguments, and reads INDIRECT before that, after everything it depends on. FROMMEMORY says that the
 // command processor reads something, whether or not a resource is known that has it.
-void Dispatches::order(const shader::Arguments &used, bool fromMemory, AdrenoMemory *indirect) {
+void Dispatches::order(const shader::Arguments &used, bool fromMemory, AdrenoMemory *indirect, bool forceMemory) {
     Hazards &hazards = _recording.hazards;
     if (_serial) hazards.beginScope();
-    _arguments->forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
-        hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
-    });
-    hazards.access(_indirect);
+    const uint32_t scope = hazards.scope();
+    if (forceMemory || _cache.needsMemoryOrder(_serial, false, _arguments.memoryChanged(), scope))
+        _arguments->forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
+            hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
+        });
+    if (forceMemory || _cache.needsIndirectOrder(_serial, _indirectVersion, scope)) hazards.access(_indirect);
     if (fromMemory || _region) hazards.readArguments();
     for (AdrenoMemory *__unsafe_unretained arguments : {indirect, _regionMemory})
         if (arguments) hazards.access(arguments, bit(UnitCommand), 0);
@@ -84,23 +94,41 @@ bool Dispatches::placeImageblock(AdrenoComputePipeline *pipeline, const uint32_t
 
 void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect) {
     if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
-    if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
-    const uint32_t *size = asked.threadsPerThreadgroup;
-    AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording];
-    if (!fitting) return;
+    if (_pipelineChanged || !_coded || _arguments.codedChanged()) {
+        AdrenoComputePipeline *coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
+        if (!coded) return;
+        if (coded != _coded) {
+            _coded = coded;
+            _fitting = nil;
+            _cache.invalidateFitting();
+        }
+        _pipelineChanged = false;
+        _arguments.codedSynced();
+    }
+    const uint32_t (&size)[3] = asked.threadsPerThreadgroup;
+    if (!_fitting || !_cache.threadgroupMatches(size)) {
+        _fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording];
+        if (!_fitting) return;
+        _cache.setFitting(size);
+    }
+    AdrenoComputePipeline *fitting = _fitting;
     const shader::Arguments &used = fitting->_kernel.arguments;
     const bool hasImageblock = used.threadgroupBuffers >> shader::imageblockMemory;
     if (hasImageblock && !placeImageblock(fitting, size)) return;
     VkCommandBuffer commands = _recording.commands();
 
-    refreshCopies(used);
-    if (fitting != _bound || _steps != _recording.steps) {
+    const bool pipelineChanged = fitting != _bound;
+    const bool memoryChanged = _arguments.memoryChanged();
+    if (pipelineChanged || memoryChanged) refreshCopies(used);
+    if (pipelineChanged || _steps != _recording.steps) {
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
         _arguments.rewrite();
     }
     _bound = fitting;
     _steps = _recording.steps;
-    order(used, asked.indirect, indirect);
+    order(used, asked.indirect, indirect, pipelineChanged);
+    _cache.markOrdered(_recording.hazards.scope(), _indirectVersion);
+    if (memoryChanged) _arguments.memorySynced();
     _recording.recordBarrier();
 
     if (used.readsGrid && memcmp(asked.threadsPerGrid, _grid.threads, sizeof _grid.threads)) {
@@ -149,6 +177,7 @@ void Dispatches::bindForCommands(const StageInterface &kernel, bool inheritsPipe
     if (inheritsPipeline) push(shader::recordAddressOffset(shader::Stage::Compute), _arguments->write(_recording.upkeep, kernel, {}));
     push(shader::bufferTableOffset(shader::Stage::Compute), _arguments->writeBuffers(_recording.upkeep, kernel.arguments));
     _bound = nil;                                      // the push constants are not a dispatch's either
+    _cache.resetOrder();
 }
 
 // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
@@ -228,8 +257,12 @@ bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, Adren
 
 void Dispatches::use(AdrenoMemory *memory, bool written) {
     Access &access = _indirect[memory];
-    access.reads = bit(UnitCompute);
-    if (written) access.writes = bit(UnitCompute);
+    const Units nextReads = access.reads | bit(UnitCompute);
+    const Units nextWrites = written ? Units(access.writes | bit(UnitCompute)) : access.writes;
+    if (access.reads == nextReads && access.writes == nextWrites) return;
+    access.reads = nextReads;
+    access.writes = nextWrites;
+    _indirectVersion++;
 }
 void Dispatches::wait(Units units, Units work) {
     _recording.hazards.beginScope();

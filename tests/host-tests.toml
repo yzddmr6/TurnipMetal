@@ -91,6 +91,14 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "stage-versions"
+paths = ["driver/StageVersions.h", "driver/Arguments.h", "driver/Draws.h", "driver/Draws.mm", "driver/Dispatches.h", "driver/Dispatches.mm", "tests/stage_versions.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/stage_versions.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "driver-contract"
 paths = ["driver/", "tools/metal_driver.py", "tests/driver_contract.py", "tests/objc_images.py"]
 needs = ["MACOS_SHARED_CACHE", "METAL_DRIVER"]

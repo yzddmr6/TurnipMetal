@@ -20,7 +20,12 @@ public:
     void setStageInRegion(const MTLRegion &region);
     void setStageInRegion(uint64_t address, AdrenoMemory *_Nullable memory);        // which a dispatch reads when the GPU gets to it
     StageArguments arguments;                          // that Metal 3 sets one by one, until a table is set
-    void setTable(const StageArguments &table) { _arguments.set(table); }
+    void setTable(const StageArguments &table) {
+        _arguments.set(table);
+        _coded = nil;
+        _fitting = nil;
+        _cache.invalidateFitting();
+    }
 
     void dispatchThreadgroups(MTLSize threadgroups, MTLSize threads);
     void dispatchThreads(MTLSize grid, MTLSize threads);
@@ -39,7 +44,7 @@ private:
     bool placeImageblock(AdrenoComputePipeline *pipeline, const uint32_t *threads);
     void refreshCopies(const shader::Arguments &used);
     void copyRegion(uint64_t to);
-    void order(const shader::Arguments &used, bool fromMemory, AdrenoMemory *_Nullable indirect);
+    void order(const shader::Arguments &used, bool fromMemory, AdrenoMemory *_Nullable indirect, bool forceMemory = true);
     void bindForCommands(const StageInterface &kernel, bool inheritsPipeline);
     bool prepareToExecute(AdrenoIndirectCommands *commands, AdrenoMemory *_Nullable range,
                           const shader::KernelPipeline *_Nullable *_Nonnull pipeline);
@@ -50,7 +55,10 @@ private:
     const bool _serial;
     AdrenoComputePipeline *__unsafe_unretained _Nullable _pipeline = nil;
     AdrenoComputePipeline *__unsafe_unretained _Nullable _coded = nil;  // the pipeline for the coded textures of the last dispatch
-    AdrenoComputePipeline *__unsafe_unretained _Nullable _bound = nil;  // and for the size of its threadgroups
+    AdrenoComputePipeline *__unsafe_unretained _Nullable _fitting = nil;          // and for its threadgroup size
+    AdrenoComputePipeline *__unsafe_unretained _Nullable _bound = nil;  // currently bound in the command buffer
+    bool _pipelineChanged = false;
+    DispatchCache _cache;
     uint32_t _steps = 0;                               // of the recording, when it was bound
     BoundArguments _arguments{arguments};
     uint32_t _threadgroupBytes[shader::imageblockMemory + 1] = {};
@@ -60,6 +68,7 @@ private:
     uint64_t _region = 0;                              // where its region is instead, or zero
     AdrenoMemory *__unsafe_unretained _Nullable _regionMemory = nil;
     Accesses _indirect;                                // what the client says its dispatches use
+    uint64_t _indirectVersion = 1;
 };
 
 NS_ASSUME_NONNULL_END

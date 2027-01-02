@@ -118,6 +118,7 @@ template <typename Memory> class HazardTracker {
 public:
     void beginScope() { _scope++; }
     void beginEncoder() { _encoder = ++_scope; }
+    uint32_t scope() const { return _scope; }
 
     // Adds an access of the current scope, before its commands are recorded.
     void access(Memory *memory, Units reads, Units writes) {

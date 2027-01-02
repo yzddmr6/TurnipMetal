@@ -212,5 +212,15 @@ int main() {
     manyResourcesAndTwoThreads();
     whatAPassGathered();
     tablesOfBothKinds();
+    {
+        Tracker tracker;
+        const uint32_t initial = tracker.scope();
+        tracker.beginScope();
+        if (tracker.scope() != initial + 1) failures++, fprintf(stderr, "scope did not advance on beginScope\n");
+        tracker.beginEncoder();
+        if (tracker.scope() != initial + 2) failures++, fprintf(stderr, "scope did not advance on beginEncoder\n");
+        tracker.clear();
+        if (tracker.scope() != initial) failures++, fprintf(stderr, "scope did not reset on clear\n");
+    }
     return failures != 0;
 }

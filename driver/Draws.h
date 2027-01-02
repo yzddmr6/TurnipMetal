@@ -6,6 +6,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -79,8 +80,10 @@ private:
     void applyScissors();
     void endQuery();
     void bindVertexBuffers(const VertexBuffers &wanted);
+    void bindIndices(const adreno::Memory &indices, VkIndexType type);
     void push(uint32_t offset, const auto &constants);
-    void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *_Nullable draw);
+    void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *_Nullable draw,
+                        bool forceMemories = true);
     bool prepare(MTLPrimitiveType type);
     bool prepare(const Topology &topology, bool meshed = false);
     bool prepare(KernelStage &stage, const KernelFunction &function, MTLSize threads, const void *_Nullable draw, MeshDraw::Run &run);
@@ -98,11 +101,27 @@ private:
     VkCommandBuffer _commands;
 
     AdrenoRenderPipeline *__unsafe_unretained _Nullable _pipeline = nil;
+    AdrenoRenderPipeline *__unsafe_unretained _Nullable _fitting = nil;
     bool _pipelineChanged = false, _colorMapChanged = false;
     VkPipeline _bound = VK_NULL_HANDLE;
     VkPrimitiveTopology _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    AdrenoDepthStencil *__unsafe_unretained _Nullable _depthStencil = nil;
+    bool _depthStencilValid = false;
+    std::optional<MTLCullMode> _cullMode;
+    std::optional<MTLWinding> _frontFacing;
+    std::optional<MTLTriangleFillMode> _fillMode;
+    std::optional<MTLDepthClipMode> _depthClipMode;
+    std::optional<float> _lineWidth;
+    std::optional<std::array<float, 3>> _depthBias;
+    std::optional<std::array<float, 2>> _depthBounds;
+    std::optional<std::array<float, 4>> _blendColor;
+    std::optional<std::array<uint32_t, 2>> _stencilReferences;
+    adreno::Memory _indices = {};
+    VkIndexType _indexType = VK_INDEX_TYPE_UINT16;
+    bool _indicesValid = false;
     BoundArguments _vertex{vertex}, _fragment{fragment};
     uint32_t _viewports = 0, _scissorsSet = 0;
+    VkViewport _flippedViewports[16] = {};
     VkRect2D _scissors[16] = {}, _scissor = {};        // and all of them together
     shader::TessellationFactors _factors = {.scale = 1};
     AdrenoMemory *__unsafe_unretained _Nullable _factorMemory = nil;

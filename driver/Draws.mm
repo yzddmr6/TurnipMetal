@@ -55,10 +55,15 @@ void Draws::setPipeline(AdrenoRenderPipeline *pipeline) {
     if (pipeline == _pipeline) return;
     upkeep.retain(pipeline);
     _pipeline = pipeline;
+    _fitting = nil;
     _pipelineChanged = true;
 }
 
 void Draws::setDepthStencil(AdrenoDepthStencil *state) {
+    if (_depthStencilValid && state == _depthStencil) return;
+    if (state) upkeep.retain(state);
+    _depthStencil = state;
+    _depthStencilValid = true;
     if (state) return [state setIn:_commands];
     vkCmdSetDepthTestEnable(_commands, false);
     vkCmdSetDepthWriteEnable(_commands, false);
@@ -67,10 +72,18 @@ void Draws::setDepthStencil(AdrenoDepthStencil *state) {
 
 void Draws::setViewports(const MTLViewport *viewports, NSUInteger count) {
     VkViewport flipped[16];
+    bool same = count == _viewports;
     for (NSUInteger i = 0; i < count; i++) {
         const MTLViewport &one = viewports[i];         // Metal's clip space points up, Vulkan's down
         flipped[i] = {float(one.originX), float(one.originY + one.height), float(one.width), float(-one.height), float(one.znear), float(one.zfar)};
+        if (same) {
+            const VkViewport &old = _flippedViewports[i];
+            same = old.x == flipped[i].x && old.y == flipped[i].y && old.width == flipped[i].width && old.height == flipped[i].height &&
+                   old.minDepth == flipped[i].minDepth && old.maxDepth == flipped[i].maxDepth;
+        }
     }
+    if (same) return;
+    for (NSUInteger i = 0; i < count; i++) _flippedViewports[i] = flipped[i];
     vkCmdSetViewportWithCount(_commands, uint32_t(count), flipped);
     if (count != _viewports) {
         _viewports = uint32_t(count);
@@ -79,12 +92,20 @@ void Draws::setViewports(const MTLViewport *viewports, NSUInteger count) {
 }
 
 void Draws::setScissors(const MTLScissorRect *rects, NSUInteger count) {
+    bool same = count == _scissorsSet;
     for (NSUInteger i = 0; i < count; i++) {
         const uint32_t x = uint32_t(std::min<NSUInteger>(rects[i].x, _pass.width())), y = uint32_t(std::min<NSUInteger>(rects[i].y, _pass.height()));
         const uint32_t width = uint32_t(std::min<NSUInteger>(rects[i].width, _pass.width() - x));
         const uint32_t height = uint32_t(std::min<NSUInteger>(rects[i].height, _pass.height() - y));
-        _scissors[i] = {{int32_t(x), int32_t(y)}, {width, height}};
+        const VkRect2D next = {{int32_t(x), int32_t(y)}, {width, height}};
+        if (same) {
+            const VkRect2D &old = _scissors[i];
+            same = old.offset.x == next.offset.x && old.offset.y == next.offset.y && old.extent.width == next.extent.width &&
+                   old.extent.height == next.extent.height;
+        }
+        _scissors[i] = next;
     }
+    if (same) return;
     _scissorsSet = uint32_t(count);
     applyScissors();
 }
@@ -100,36 +121,60 @@ void Draws::applyScissors() {
 }
 
 void Draws::setCullMode(MTLCullMode mode) {
+    if (_cullMode == mode) return;
+    _cullMode = mode;
     static constexpr VkCullModeFlags modes[] = {VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT};
     vkCmdSetCullMode(_commands, modes[mode]);
 }
 void Draws::setFrontFacing(MTLWinding winding) {
+    if (_frontFacing == winding) return;
+    _frontFacing = winding;
     vkCmdSetFrontFace(_commands, winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
 }
 void Draws::setFillMode(MTLTriangleFillMode mode) {
+    if (_fillMode == mode) return;
+    _fillMode = mode;
     vkCmdSetPolygonModeEXT(_commands, mode == MTLTriangleFillModeFill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE);
 }
 void Draws::setDepthClipMode(MTLDepthClipMode mode) {
+    if (_depthClipMode == mode) return;
+    _depthClipMode = mode;
     vkCmdSetDepthClampEnableEXT(_commands, mode == MTLDepthClipModeClamp);
     vkCmdSetDepthClipEnableEXT(_commands, mode == MTLDepthClipModeClip);
 }
 void Draws::setDepthBias(float bias, float slope, float clamp) {
+    const std::array<float, 3> wanted = {bias, slope, clamp};
+    if (_depthBias == wanted) return;
+    _depthBias = wanted;
     vkCmdSetDepthBiasEnable(_commands, bias != 0 || slope != 0);
     vkCmdSetDepthBias(_commands, bias, clamp, slope);
 }
 void Draws::setDepthBounds(float min, float max) {
+    const std::array<float, 2> wanted = {min, max};
+    if (_depthBounds == wanted) return;
+    _depthBounds = wanted;
     vkCmdSetDepthBoundsTestEnable(_commands, min > 0 || max < 1);
     vkCmdSetDepthBounds(_commands, min, max);
 }
 void Draws::setBlendColor(float red, float green, float blue, float alpha) {
-    const float constants[4] = {red, green, blue, alpha};
-    vkCmdSetBlendConstants(_commands, constants);
+    const std::array<float, 4> wanted = {red, green, blue, alpha};
+    if (_blendColor == wanted) return;
+    _blendColor = wanted;
+    vkCmdSetBlendConstants(_commands, wanted.data());
 }
 void Draws::setStencilReferences(uint32_t front, uint32_t back) {
+    const std::array<uint32_t, 2> wanted = {front, back};
+    if (_stencilReferences == wanted) return;
+    _stencilReferences = wanted;
     vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_FRONT_BIT, front);
     vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_BACK_BIT, back);
 }
-void Draws::setLineWidth(float width) { vkCmdSetLineWidth(_commands, std::clamp(width, 1.f, _recording.device.limits->maxLineWidth)); }
+void Draws::setLineWidth(float width) {
+    const float clamped = std::clamp(width, 1.f, _recording.device.limits->maxLineWidth);
+    if (_lineWidth == clamped) return;
+    _lineWidth = clamped;
+    vkCmdSetLineWidth(_commands, clamped);
+}
 
 void Draws::setTessellationFactors(uint64_t address, AdrenoMemory *memory, NSUInteger instanceStride) {
     _factorMemory = memory;
@@ -148,7 +193,10 @@ void Draws::setControlPointIndices(uint64_t address) {
 
 void Draws::setTable(const StageArguments &table, MTLRenderStages stages) {
     if (stages & MTLRenderStageVertex) _vertex.set(table);
-    if (stages & MTLRenderStageFragment) _fragment.set(table);
+    if (stages & MTLRenderStageFragment) {
+        _fragment.set(table);
+        _fitting = nil;
+    }
     if (stages & MTLRenderStageObject) meshStages().object.bound.set(table);
     if (stages & MTLRenderStageMesh) meshStages().mesh.bound.set(table);
     if (stages & MTLRenderStageTile) tileStage().bound.set(table);
@@ -182,17 +230,22 @@ void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset)
 }
 
 void Draws::setColorMap(MTLLogicalToPhysicalColorAttachmentMap *map) {
-    _colorMap = alike;
-    if (map) for (uint32_t i = 0; i < 8; i++) _colorMap[i] = uint32_t([map getPhysicalIndexForLogicalIndex:i]);
+    EachColor next = alike;
+    if (map) for (uint32_t i = 0; i < 8; i++) next[i] = uint32_t([map getPhysicalIndexForLogicalIndex:i]);
+    if (next == _colorMap) return;
+    _colorMap = next;
+    _fitting = nil;
     _colorMapChanged = true;
 }
 
 void Draws::setViews(NSUInteger count, const MTLVertexAmplificationViewMapping *mappings) {
-    _views = 0;
+    uint32_t next = 0;
     for (unsigned i = 0; i < count; i++) {
         const MTLVertexAmplificationViewMapping place = mappings ? mappings[i] : MTLVertexAmplificationViewMapping{};
-        _views |= shader::viewPlace(i, place.renderTargetArrayIndexOffset, place.viewportArrayIndexOffset);
+        next |= shader::viewPlace(i, place.renderTargetArrayIndexOffset, place.viewportArrayIndexOffset);
     }
+    if (next == _views) return;
+    _views = next;
     _viewsChanged = true;
 }
 
@@ -208,22 +261,26 @@ void Draws::push(uint32_t offset, const auto &constants) {
     vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof constants, &constants);
 }
 
-void Draws::writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *draw) {
+void Draws::writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *draw, bool forceMemories) {
     const shader::Arguments &arguments = function.arguments;
     const Units unit = bit(stage == shader::Stage::Vertex ? UnitVertex : UnitFragment);
-    bool reads = false, writes = false;                // what an ordered fragment wrote, and at all
-    bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
-        reads |= !written && _part.accesses[memory].writes & unit;
-        writes |= written;
-        use(memory, unit, written);
-    });
-    if (stage == shader::Stage::Fragment && _pipeline->_ordered) {
-        // Metal's fragments see what the ones they wait for wrote, whatever draw those are of. The GPU's order leaves the texture cache as
-        // it was, so a read of a texture may still find what it held before.
-        if (reads && _orderedWrites) barrier(MTLRenderStageFragment, MTLRenderStageFragment, false);
-        _orderedWrites |= writes;
+    const bool ordered = stage == shader::Stage::Fragment && _pipeline->_ordered;
+    if (forceMemories || bound.memoryChanged() || ordered) {
+        bool reads = false, writes = false;            // what an ordered fragment wrote, and at all
+        bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
+            reads |= !written && _part.accesses[memory].writes & unit;
+            writes |= written;
+            use(memory, unit, written);
+        });
+        if (ordered) {
+            // Metal's fragments see what the ones they wait for wrote, whatever draw those are of. The GPU's order leaves the texture cache as
+            // it was, so a read of a texture may still find what it held before.
+            if (reads && _orderedWrites) barrier(MTLRenderStageFragment, MTLRenderStageFragment, false);
+            _orderedWrites |= writes;
+        }
+        bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part.copies.add(texture, written); });
+        bound.memorySynced();
     }
-    bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part.copies.add(texture, written); });
     push(shader::recordAddressOffset(stage), bound->write(upkeep, function, {.threadgroup = _tileMemory, .draw = draw}));
     bound.written();
     if (!arguments.buffersApart) return;
@@ -245,6 +302,14 @@ void Draws::bindVertexBuffers(const VertexBuffers &wanted) {
     // The whole range at once: each call has the GPU load every buffer again.
     const uint32_t first = std::countr_zero(wanted.used), count = std::bit_width(wanted.used) - first;
     adreno::bindVertexBuffers(_commands, first, {buffers + first, count}, strides + first);
+}
+
+void Draws::bindIndices(const adreno::Memory &indices, VkIndexType type) {
+    if (_indicesValid && _indices.address == indices.address && _indices.bytes == indices.bytes && _indexType == type) return;
+    _indices = indices;
+    _indexType = type;
+    _indicesValid = true;
+    adreno::bindIndices(_commands, indices, type);
 }
 
 bool Draws::prepare(MTLPrimitiveType type) {
@@ -302,7 +367,8 @@ bool Draws::prepare(const Topology &topology, bool meshed) {
         _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
         return false;
     }
-    if (_pipelineChanged || _colorMapChanged || _fragment.changed()) {
+    const bool needPipeline = _pipelineChanged || _colorMapChanged || !_fitting || _fragment.codedChanged();
+    if (needPipeline) {
         // The fragment function is compiled for the textures that hold codes.
         AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
         if (!fitting) return false;
@@ -315,10 +381,14 @@ bool Draws::prepare(const Topology &topology, bool meshed) {
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
             _bound = wanted;
         }
+        _fitting = fitting;
+        _fragment.codedSynced();
+    }
+    if (needPipeline || _fragment.changed()) {
         shader::PassArguments pass = {};
-        if (fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
-        if (fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
-        writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, &pass);
+        if (_fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
+        if (_fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
+        writeArguments(_fragment, _fitting->_fragment, shader::Stage::Fragment, &pass, needPipeline);
     }
     if (!meshed && (_pipelineChanged || _vertex.changed())) {
         if (_vertex->coded(_pipeline->_vertex.arguments)) {
@@ -338,12 +408,20 @@ bool Draws::prepare(const Topology &topology, bool meshed) {
             factors.most = _pipeline->_mostFactor;
             if (_pipeline->_takesCommands) {
                 push(shader::patchOffset, shader::PatchConstants{factors.address, factors.controlPointIndices, factors.instanceStride, 0});
+                _viewsChanged = true;                  // patchOffset aliases viewsOffset
                 factors.instanceStride = perInstance ? ~0u : 0;
             }
             if (_factorMemory) use(_factorMemory, bit(UnitVertex), false);
         }
-        bindVertexBuffers(_pipeline->_vertexBuffers);
-        writeArguments(_vertex, _pipeline->_vertex, shader::Stage::Vertex, tessellated ? &factors : nullptr);
+        const VertexBuffers &vertexBuffers = _pipeline->_vertexBuffers;
+        if (vertexBuffers.used) {
+            const uint32_t sourceMask = vertexBufferSourceMask(vertexBuffers.used, vertexBuffers.shifted, vertexBuffers.sources);
+            if (_pipelineChanged || _vertex.buffersChanged(sourceMask)) {
+                bindVertexBuffers(vertexBuffers);
+                _vertex.buffersBound(sourceMask);
+            }
+        }
+        writeArguments(_vertex, _pipeline->_vertex, shader::Stage::Vertex, tessellated ? &factors : nullptr, _pipelineChanged);
     }
     if (_pipeline->_amplifies && std::exchange(_viewsChanged, false))
         vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::viewsOffset, sizeof _views, &_views);
@@ -365,7 +443,7 @@ void Draws::draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count, NSUI
 void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, NSUInteger count, NSUInteger instances,
                         NSInteger baseVertex, NSUInteger baseInstance) {
     if (!prepare(type)) return;
-    adreno::bindIndices(_commands, indices, vulkanType(indexType));
+    bindIndices(indices, vulkanType(indexType));
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
 }
 
@@ -380,7 +458,7 @@ void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &ind
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
     if (!prepare(type)) return;
     readArguments();
-    adreno::bindIndices(_commands, indices, vulkanType(indexType));
+    bindIndices(indices, vulkanType(indexType));
     adreno::drawIndexedIndirect(_commands, arguments);
 }
 
@@ -388,7 +466,7 @@ void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &ind
 void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
     if (!prepare(patches)) return;
     if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
-    adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
+    bindIndices(indices, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
 }
 void Draws::drawPatchesIndirect(const adreno::Memory &indices, uint64_t arguments) {
@@ -402,7 +480,7 @@ void Draws::drawPatchesIndirect(const adreno::Memory &indices, uint64_t argument
     memset(indexed.contents, 0, sizeof(VkDrawIndexedIndirectCommand));
     adreno::copyArguments(_commands, arguments, indexed.address, alike / sizeof(uint32_t));
     adreno::copyArguments(_commands, arguments + alike, indexed.address + offsetof(VkDrawIndexedIndirectCommand, firstInstance), 1);
-    adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
+    bindIndices(indices, VK_INDEX_TYPE_UINT32);
     adreno::drawIndexedIndirect(_commands, indexed.address);
 }
 
@@ -502,8 +580,10 @@ void Draws::expectPipelines(AdrenoIndirectCommands *commands) {
     adreno::expectPipelines(_commands);
     // The next draw starts anew.
     _bound = VK_NULL_HANDLE;
-    _vertex.rewrite();
-    _fragment.rewrite();
+    _fitting = nil;
+    _indicesValid = false;
+    _vertex.reset();
+    _fragment.reset();
 }
 
 // Everything draws of COMMANDS need besides themselves, with the encoder's pipeline or another. They bring their own topology, and with ANY
@@ -542,8 +622,10 @@ AdrenoRenderPipeline *Draws::anyPipelineOf(AdrenoIndirectCommands *commands) {
 bool Draws::execute(AdrenoIndirectCommands *commands, NSRange range) {
     AdrenoRenderPipeline *own = _pipeline, *any = anyPipelineOf(commands);
     const bool executed = [commands forEachPartOf:range any:any draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
-        if (prepareToExecute(commands, pipeline, any && pipeline == any))
+        if (prepareToExecute(commands, pipeline, any && pipeline == any)) {
             adreno::draw(_commands, {commands->_buffer->_address, commands->_layout.stride, uint32_t(part.location), uint32_t(part.length)});
+            _indicesValid = false;
+        }
     }];
     setPipeline(own);
     return executed;
@@ -571,6 +653,7 @@ bool Draws::execute(AdrenoIndirectCommands *commands, uint64_t range) {
     }
     if (!parts || !prepareToExecute(commands, used, any && used == any)) return true;
     adreno::draw(_commands, rangeFromGPU(commands, range, upkeep));
+    _indicesValid = false;
     setPipeline(own);
     return true;
 }
