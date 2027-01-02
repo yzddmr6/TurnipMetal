@@ -38,7 +38,7 @@ apple2 = [
   { name = "Texture swizzle", status = "tested", cases = ["texture.swizzles"] },
   { name = "Placement heap", status = "tested", cases = ["heap.placement", "heap.aliases-share-memory"] },
   { name = "Fast resource loading", status = "untested", en = "No case loads a file.", zh = "没有用例加载文件。" },
-  { name = "Depth sample compare bias and gradient", status = "untested", en = "Comparisons are checked at a given level only, not with a bias or gradient.", zh = "比较采样只核对过指定层级，没有核对偏移和梯度。" },
+  { name = "Depth sample compare bias and gradient", status = "tested", cases = ["sampler.compare-bias-and-gradient"] },
   { name = "Nonprivate depth stencil textures", status = "tested", cases = ["depth-stencil.nonprivate"] },
 ]
 

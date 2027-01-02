@@ -279,6 +279,35 @@ CASE("sampler.compare") {
         }
 }
 
+CASE("sampler.compare-bias-and-gradient") {
+    // Mipmapped depth2d where level 0 fails Less (1.0) and level 2 passes Less (0.1).
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatDepth32Float, 8, 8, MTLTextureUsageShaderRead);
+    descriptor.mipmapLevelCount = 4;
+    id<MTLTexture> image = texture(descriptor);
+    const float levelDepths[] = {1.0f, 0.8f, 0.1f, 0.0f};
+    for (NSUInteger level = 0; level < 4; level++) {
+        const NSUInteger side = 8 >> level;
+        std::vector<float> data(side * side, levelDepths[level]);
+        [image replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:level withBytes:data.data() bytesPerRow:side * sizeof(float)];
+    }
+    id<MTLSamplerState> how = sampler(^(MTLSamplerDescriptor *d) {
+        d.compareFunction = MTLCompareFunctionLess;
+        d.minFilter = d.magFilter = MTLSamplerMinMagFilterNearest;
+        d.mipFilter = MTLSamplerMipFilterNearest;
+    });
+    // MTLCompareFunctionLess compares reference < stored: 0.5 < 1.0 (1), 0.5 < 0.8 (1), 0.5 < 0.1 (0), 0.5 < 0.0 (0).
+    std::vector<Color> points = {{0.0f, 0.5f, 0, 0}, {1.0f, 0.5f, 0, 0}, {2.0f, 0.5f, 0, 0}, {3.0f, 0.5f, 0, 0}};
+    std::vector<Color> wanted = {{1, 1, 1, 1}, {1, 1, 1, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    compare(@"bias", points,
+            look(@"depth2d<float>", @"float4(image.sample_compare(how, float2(0.5), point.y, bias(point.x)))", image, how, points), wanted, 0.005f);
+    // Gradient magnitude dx = 2^(level) / 8 selects the matching mip level.
+    std::vector<Color> gradPoints = {{1.0f / 8, 0.5f, 0, 0}, {2.0f / 8, 0.5f, 0, 0}, {4.0f / 8, 0.5f, 0, 0}, {8.0f / 8, 0.5f, 0, 0}};
+    compare(@"gradient", gradPoints,
+            look(@"depth2d<float>", @"float4(image.sample_compare(how, float2(0.5), point.y, gradient2d(float2(point.x, 0), float2(0, point.x))))",
+                 image, how, gradPoints),
+            wanted, 0.005f);
+}
+
 CASE("sampler.gather") {
     id<MTLTexture> image = grid();
     id<MTLSamplerState> how = sampler(^(MTLSamplerDescriptor *descriptor) {
