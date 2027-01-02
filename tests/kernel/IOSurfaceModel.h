@@ -194,7 +194,9 @@ public:
         static IOSurfaceSharedEventListener instance;
         return instance;
     }
+    static bool inCallback() {return in_callback_;}
 private:
+    inline static thread_local bool in_callback_=false;
     void run();
 };
 
@@ -288,7 +290,9 @@ inline void IOSurfaceSharedEventListener::run()
         queue_.pop_front();
         ++in_flight_;
         g.unlock();
+        in_callback_=true;
         d.callback(d.target,d.event,d.value,d.options);
+        in_callback_=false;
         d.target->release();
         d.event->release();
         release();

@@ -1081,6 +1081,71 @@ static void sharedEventAbandoned()
     CHECK(b.slot(e2.value_slot)==100);
 }
 
+/* IOSurface's shared listener only queues the timeline; surface marks, re-arms, power wakeups and releases run on signaler_. */
+static void sharedEventOffload()
+{
+    /* Chained surface write, second shared-event arm, and waking an asleep GPU all stay off the listener thread. */
+    {
+        Rig rig;
+        Client a(rig,"a");
+        Rig::surface(1,Page,{&a.task});
+        IOSurfaceSharedEvent *se1=Rig::sharedEvent(1,{&a.task}),*se2=Rig::sharedEvent(2,{&a.task});
+        const auto s=a.import(1);
+        const auto e1=a.importEvent(1),e2=a.importEvent(2);
+        const auto q1=a.queue(),q2=a.queue();
+        a.submit(q1.handle,{{a.ib(1)},{{s.handle,GpuSurfaceWrite,0}},{{e1.handle,1}}});
+        a.submit(q2.handle,{{a.ib(2)},{},{{e1.handle,1},{e2.handle,1}}});
+        rig.asleep=true;
+        se1->signal(1);
+        IOSurfaceSharedEventListener::singleton().drain();
+        CHECK(rig.asleep && !rig.onRing() && !se2->pendingCount());
+        rig.settle();
+        CHECK(!rig.asleep && rig.onRing()==1 && se2->pendingCount()==1);
+        rig.run();
+        CHECK(rig.ran==Tags{1});
+        se2->signal(1);
+        rig.run();
+        CHECK((rig.ran==Tags{1,2}));
+    }
+    /* A second shared event signalled after followSignaled() left its drain loop re-enters signaler_ without losing a wakeup. */
+    {
+        Rig rig;
+        Client a(rig,"a");
+        IOSurfaceSharedEvent *se1=Rig::sharedEvent(3,{&a.task}),*se2=Rig::sharedEvent(4,{&a.task});
+        const auto e1=a.importEvent(3),e2=a.importEvent(4);
+        const auto q1=a.queue(),q2=a.queue();
+        a.submit(q1.handle,{{a.ib(1)},{},{{e1.handle,1}}});
+        a.submit(q2.handle,{{a.ib(2)},{},{{e2.handle,1}}});
+        rig.asleep=true;
+        rig.on_acquire=[&] {
+            se2->signal(1);
+            IOSurfaceSharedEventListener::singleton().drain();
+        };
+        se1->signal(1);
+        IOSurfaceSharedEventListener::singleton().drain();
+        rig.run();
+        CHECK(!rig.on_acquire && (rig.ran==Tags{1,2}));
+    }
+    /* Even when followLocked() returns false, followSignaled() still buries the last reference to the shared event. */
+    {
+        Rig rig;
+        Client a(rig,"a");
+        IOSurfaceSharedEvent *se=Rig::sharedEvent(5,{&a.task});
+        const auto e=a.importEvent(5);
+        const auto q1=a.queue(),q2=a.queue();
+        a.submit(q1.handle,{{a.ib(1)},{},{{e.handle,5}}});
+        se->signal(5);
+        IOSurfaceSharedEventListener::singleton().drain();
+        a.submit(q2.handle,{{a.ib(2)},{},{{e.handle,5}}});
+        while(rig.step()) {rig.device.completed();rig.device.retired();}
+        CHECK((rig.ran==Tags{1,2}));
+        CHECK(!rig.device.closeHandle(a.c,e.handle));
+        CHECK(se->references==2);
+        CHECK(HostRunCalls(false));
+        CHECK(se->references==1);
+    }
+}
+
 static void dying()
 {
     Rig rig;
@@ -1476,7 +1541,7 @@ int main()
     memory();closing();imports();budget();idleOrder();youngerThanAWait();purgeable();purgeRace();closedInTheSweep();surfaces();surfacePages();
     besideALargeSurface();idleSurfaces();renderServerFirst();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
-    waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();dying();
+    waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();sharedEventOffload();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");

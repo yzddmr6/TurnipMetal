@@ -5,6 +5,7 @@
 #include "GpuMachine.h"
 #include "GpuSurfaceCache.h"
 #include "IOSurfaceModel.h"
+#include <functional>
 
 bool GpuCpuPagesFit() {return true;}
 IOReturn GpuCacheMaintain(void *,size_t,GpuCacheOperation) {return kIOReturnSuccess;}
@@ -14,9 +15,14 @@ class Rig : public Machine {
     static Rig *self(void *context) {return static_cast<Rig *>(context);}
     static IOReturn acquire(void *c)
     {
+        if(IOSurfaceSharedEventListener::inCallback()) {
+            std::puts("panic: power.acquire called on IOSurfaceSharedEventListener");
+            std::_Exit(1);
+        }
         Rig *r=self(c);
         if(r->down)return kIOReturnNotResponding;
         r->asleep=false;++r->holders;
+        if(r->on_acquire) {auto hook=std::move(r->on_acquire);r->on_acquire=nullptr;hook();}
         return kIOReturnSuccess;
     }
     static void releasePower(void *c) {--self(c)->holders;}
@@ -33,6 +39,10 @@ class Rig : public Machine {
     inline static void (*mark_)(void *watch);
     static void written(void *watch)
     {
+        if(IOSurfaceSharedEventListener::inCallback()) {
+            std::puts("panic: surface_written called on IOSurfaceSharedEventListener");
+            std::_Exit(1);
+        }
         mark_(watch);
         GpuRun run{};
         CHECK(current()->device.waitSurface(watch,GpuNow(),&run)==kIOReturnTimeout);
@@ -58,6 +68,10 @@ class Rig : public Machine {
             std::puts("panic: IOSurfaceSharedEvent called with a core lock held");
             std::_Exit(1);
         }
+        if(IOSurfaceSharedEventListener::inCallback()) {
+            std::puts("panic: IOSurfaceSharedEvent called on IOSurfaceSharedEventListener");
+            std::_Exit(1);
+        }
     }
     static void *eventLook(void *task,uint32_t port) {checkUnlocked();return event_look_(task,port);}
     static void eventSig(void *e,uint64_t v) {checkUnlocked();event_sig_(e,v);}
@@ -73,6 +87,7 @@ public:
     bool down=false,polled=false;
     int ring_failures=0,pages_done=0;
     unsigned placed=0;                                 /* times the governor heard of work */
+    std::function<void()> on_acquire;
     std::vector<std::string> lines;
     static std::map<uint32_t,std::unique_ptr<IOSurface>> &surfaces() {static std::map<uint32_t,std::unique_ptr<IOSurface>> all;return all;}
     static Rig *&current() {static Rig *rig;return rig;}

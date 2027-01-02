@@ -60,12 +60,13 @@ struct GpuTimeline {
     GpuView *views=nullptr;                            /* written under the device's and the completion lock */
     uint32_t waiting=0;                                /* threads of the kernel asleep on it, as GpuSlots::waiting */
     /* Of a shared event: the IOSurfaceSharedEvent, retained, whose value this one follows; the next one in its list; the lowest value that
-     * held jobs wait for and IOSurface tells of, or zero; whether it has yet to be asked to, and the next such one. */
+     * held jobs wait for and IOSurface tells of, or zero; whether it has yet to be asked to, and the next such one; whether IOSurface told
+     * of it and the worker has yet to follow, and the next such one. */
     void *shared=nullptr;
     GpuTimeline *next_shared=nullptr;
     uint64_t armed=0;
-    bool to_arm=false;
-    GpuTimeline *next_to_arm=nullptr;
+    bool to_arm=false,signaled=false;
+    GpuTimeline *next_to_arm=nullptr,*next_signaled=nullptr;
     /* Of a queue. */
     uint64_t submitted=0;                              /* the value of its newest job */
     uint64_t served=0;                                 /* the number, among all, of its last job that went on a ring */

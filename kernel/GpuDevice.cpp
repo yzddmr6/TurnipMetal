@@ -9,7 +9,8 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
 {
     config_=config;
     if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings) || !(sweeper_=GpuCallAllocate(sweepCall,this)) ||
-        !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)))
+        !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)) ||
+        !(signaler_=GpuCallAllocate(signalCall,this)))
         return kIOReturnNoMemory;
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
@@ -309,19 +310,40 @@ IOReturn GpuDevice::signal(GpuConnection *c,const GpuPoint &point)
     }
     return kIOReturnSuccess;
 }
-/* On a thread that all of IOSurface's listeners share. */
+/* On a thread that all of IOSurface's listeners share: do not call back into IOSurface or wait for power here. */
 void GpuDevice::eventSignaled(const void *shared)
 {
-    GpuJob *marked=nullptr;
+    bool wake=false;
     {
         GpuHeld held(lock_);
         GpuTimeline *const t=*sharedLocked(shared);
-        if(t && followLocked(t))marked=lineUpLocked(t->held);
+        if(t && !t->signaled) {
+            t->signaled=true;++t->references;
+            t->next_signaled=signaled_;signaled_=t;
+            wake=true;
+        }
     }
-    mark(marked);
-    arm();
-    if(config_.power.awake(config_.power.context))drive();
-    else GpuCallEnter(worker_);
+    if(wake)GpuCallEnter(signaler_);
+}
+void GpuDevice::followSignaled()
+{
+    bool any=false;
+    for(;;) {
+        GpuJob *marked=nullptr;
+        {
+            GpuHeld held(lock_);
+            GpuTimeline *const t=signaled_;
+            if(!t)break;
+            signaled_=t->next_signaled;
+            t->signaled=false;
+            if(followLocked(t))marked=lineUpLocked(t->held);
+            dropTimelineLocked(t);
+            any=true;
+        }
+        mark(marked);
+        arm();
+    }
+    if(any) {drive();bury();}
 }
 
 IOReturn GpuDevice::wait(GpuConnection *c,const void *input,size_t bytes)

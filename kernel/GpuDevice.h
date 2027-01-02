@@ -189,7 +189,7 @@ private:
     /* pages_ serializes what wires buffers and what gives pages back; lock_ everything else: pages_ -> lock_ -> completion_ -> space. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
-    GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr;
+    GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr,*signaler_=nullptr;
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
     GpuSurfaceList asked_[2];                          /* whose pages are to be wired: programs' and, before them, the render server's */
@@ -208,7 +208,7 @@ private:
     enum : unsigned {EventLists=64};
     GpuTimeline *shared_[EventLists]={};               /* the shared events', by their IOSurfaceSharedEvent */
     GpuTimeline *buried_events_=nullptr;               /* and the unreferenced, to be freed outside lock_ */
-    GpuTimeline *to_arm_=nullptr;                      /* each counted */
+    GpuTimeline *to_arm_=nullptr,*signaled_=nullptr;   /* each counted */
 
     /* Suffix Locked: under lock_. */
     void dropLocked(GpuConnection *);
@@ -255,6 +255,7 @@ private:
     void mark(GpuJob *);
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);
+    void followSignaled();
     void drive();
     void work();
     void rebind();
@@ -265,6 +266,7 @@ private:
     static void sweepCall(void *self,void *);
     static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
     static void bindCall(void *self,void *) {static_cast<GpuDevice *>(self)->rebind();}
+    static void signalCall(void *self,void *) {static_cast<GpuDevice *>(self)->followSignaled();}
     /* deadline: mach_absolute_time, UINT64_MAX for none. ready() is looked at once the thread is counted and about to sleep, so a wake in
      * between is not lost. Aborted when *closed or the GPU is gone. Signals end only a program's own waits, those with closed: nobody
      * calls the others again. */
