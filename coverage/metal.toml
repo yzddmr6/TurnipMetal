@@ -88,7 +88,7 @@ apple5 = [
   { name = "Stencil resolve", status = "tested", cases = ["msaa.depth-and-stencil-resolve", "depth-stencil.resolves-apart"] },
   { name = "Nonsquare tile dispatch", status = "tested", cases = ["tile.reduction"] },
   { name = "MetalFX frame interpolation", status = "partial", cases = ["metalfx.frame-interpolator", "metalfx.frame-interpolator-metal-4"], en = "Not for use yet: the picture in between shows the later frame, and one of 3392x2400 takes 260 ms.", zh = "还不能用：插出来的是后一帧的画面，一幅 3392×2400 的要 260 毫秒。" },
-  { name = "MTLAttributeFormat.floatRGB9E5 and .floatRG11B10", status = "partial", cases = ["vertex.formats", "vertex.shared-exponent"], en = "floatRGB9E5 is refused as a vertex attribute.", zh = "顶点属性不支持 floatRGB9E5。" },
+  { name = "MTLAttributeFormat.floatRGB9E5 and .floatRG11B10", status = "tested", cases = ["vertex.formats", "vertex.shared-exponent"] },
 ]
 
 apple6 = [

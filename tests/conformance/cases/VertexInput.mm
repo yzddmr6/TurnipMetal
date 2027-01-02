@@ -103,14 +103,12 @@ CASE("vertex.formats", 60) {
 }
 
 CASE("vertex.shared-exponent") {
-    const Fetch fetch = fetchFor(Kind::SharedExponent);
-    NSError *error;
-    MTLRenderPipelineDescriptor *descriptor = fetchDescriptor(fetching(fetch.type), MTLVertexFormatFloatRGB9E5, fetch.output);
-    if (![device newRenderPipelineStateWithDescriptor:descriptor error:&error]) {
-        require(error.localizedDescription.length, @"no pipeline, and no reason");
-        refused(@"%@", error.localizedDescription);
-    }
     fetchAll(^bool(const Format &format) { return format.kind == Kind::SharedExponent; }, ^Fetch(Kind kind) { return fetchFor(kind); });
+    // Integer shader inputs cannot fetch a floating-point shared-exponent vertex attribute.
+    NSError *error;
+    MTLRenderPipelineDescriptor *bad = fetchDescriptor(fetching(@"uint4"), MTLVertexFormatFloatRGB9E5, MTLPixelFormatRGBA32Uint);
+    expect(![device newRenderPipelineStateWithDescriptor:bad error:&error] && error.localizedDescription.length,
+           @"integer vertex input accepted FloatRGB9E5");
 }
 
 CASE("vertex.integers-as-floats", 60) {

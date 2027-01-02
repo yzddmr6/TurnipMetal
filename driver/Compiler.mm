@@ -67,6 +67,9 @@ shader::CompileKey fragmentKey(MTLRenderPipelineDescriptor *descriptor) {
 
 shader::CompileKey vertexKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFunctionVariant *fragment) {
     auto key = stageKey(shader::Stage::Vertex, descriptor, descriptor.maxVertexCallStackDepth);
+    if (MTLVertexDescriptor *input = descriptor.vertexDescriptor)
+        for (unsigned i = 0; i < 31; i++)
+            if (input.attributes[i].format == MTLVertexFormatFloatRGB9E5) key.rgb9e5Attributes |= 1u << i;
     if (fragment) std::ranges::copy(fragment->_compiled.varyings, key.varyings);
     id<MTLFunction> function = descriptor.vertexFunction;
     if (function.patchType == MTLPatchTypeNone) return key;

@@ -240,6 +240,71 @@ declare float @air.interpolate_{where}_no_perspective.f32(ptr addrspace(1){more}
         with self.assertRaisesRegex(lab.Refused, 'tint has no location'):
             lab.compile(air.assemble(shade), lab.FRAGMENT)
 
+    def test_rgb9e5_vertex_attributes(self):
+        """Vertex inputs marked in rgb9e5Attributes fetch R32_UINT and unpack shared-exponent RGB9E5 with alpha 1."""
+        pack = lambda r, g, b, e: r | (g << 9) | (b << 18) | (e << 27)
+        decode = lambda r, g, b, e: tuple(math.ldexp(c, e - 24) for c in (r, g, b))
+        words = [(256, 128, 64, 16), (511, 1, 255, 15), (400, 200, 100, 0)]
+        vertex = '''define <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> @corners(i32 %id, <4 x float> %a, <4 x half> %b, <3 x float> %c) {
+%one = icmp eq i32 %id, 1
+%two = icmp eq i32 %id, 2
+%x = select i1 %one, float 3.0, float -1.0
+%y = select i1 %two, float 3.0, float -1.0
+%p0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+%p = insertelement <4 x float> %p0, float %y, i32 1
+%bf = fpext <4 x half> %b to <4 x float>
+%r0 = insertvalue <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> undef, <4 x float> %p, 0
+%r1 = insertvalue <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> %r0, <4 x float> %a, 1
+%r2 = insertvalue <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> %r1, <4 x float> %bf, 2
+%r3 = insertvalue <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> %r2, <3 x float> %c, 3
+ret <{ <4 x float>, <4 x float>, <4 x float>, <3 x float> }> %r3
+}
+!air.vertex = !{!0}
+!0 = !{ptr @corners, !{!{!"air.position"}, !{!"air.vertex_output", !"a", !"air.location", i32 0}, !{!"air.vertex_output", !"b", !"air.location", i32 1}, !{!"air.vertex_output", !"c", !"air.location", i32 2}},
+       !{!{i32 0, !"air.vertex_id"}, !{i32 1, !"air.vertex_input", !"air.location_index", i32 0, i32 1}, !{i32 2, !"air.vertex_input", !"air.location_index", i32 3, i32 1}, !{i32 3, !"air.vertex_input", !"air.location_index", i32 5, i32 1}}}
+'''
+        shade = fragment('''%s0 = insertvalue { <4 x float>, <4 x float>, <4 x float> } undef, <4 x float> %a, 0
+%s1 = insertvalue { <4 x float>, <4 x float>, <4 x float> } %s0, <4 x float> %b, 1
+%cx = extractelement <3 x float> %c, i32 0
+%cy = extractelement <3 x float> %c, i32 1
+%cz = extractelement <3 x float> %c, i32 2
+%c0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %cx, i32 0
+%c1 = insertelement <4 x float> %c0, float %cy, i32 1
+%c2 = insertelement <4 x float> %c1, float %cz, i32 2
+%out = insertvalue { <4 x float>, <4 x float>, <4 x float> } %s1, <4 x float> %c2, 2
+ret { <4 x float>, <4 x float>, <4 x float> } %out''',
+                         [('<4 x float> %a', '!"air.fragment_input", !"a", !"air.flat", !"air.location", i32 0'),
+                          ('<4 x float> %b', '!"air.fragment_input", !"b", !"air.flat", !"air.location", i32 1'),
+                          ('<3 x float> %c', '!"air.fragment_input", !"c", !"air.flat", !"air.location", i32 2')],
+                         outputs=('!{!"air.render_target", i32 0, i32 0}', '!{!"air.render_target", i32 1, i32 0}', '!{!"air.render_target", i32 2, i32 0}'),
+                         returns='{ <4 x float>, <4 x float>, <4 x float> }')
+        shade_nir, shade_header = lab.compile(air.assemble(shade), lab.FRAGMENT)
+        mask = (1 << 0) | (1 << 3) | (1 << 5)
+        vertex_nir, vertex_header = lab.compile(air.assemble(vertex), lab.VERTEX, varyings=shade_header.varyings, rgb9e5_attributes=mask)
+        self.assertEqual(mask, vertex_header.vertexAttributes)
+        self.assertEqual(mask, vertex_header.floatAttributes)
+        heap = lab.Heap()
+        t0, t1, t2 = Target(heap), Target(heap), Target(heap)
+        rec_v, _ = lab.record(vertex_header, heap)
+        rec_f, _ = lab.record(shade_header, heap)
+        raw = b''.join(struct.pack('<3I', pack(*words[0]), pack(*words[1]), pack(*words[2])) for _ in range(3))
+        d = lab.Draw(vertices=3, instances=1, topology=3, width=SIZE, height=SIZE, layers=1, samples=1, depth=-1,
+                     attributes=mask, stride=12, vertexData=lab.c.cast(lab.c.c_char_p(raw), lab.c.c_void_p), vertexBytes=len(raw))
+        d.colours[:] = [t0.slot, t1.slot, t2.slot] + [-1] * 5
+        d.formats[0] = d.formats[3] = d.formats[5] = R32UI
+        d.offsets[0], d.offsets[3], d.offsets[5] = 0, 4, 8
+        d.constants[0], d.constants[1] = rec_v.address, rec_f.address
+        lab.gpu().gpu_draw(vertex_nir, len(vertex_nir), shade_nir, len(shade_nir), d)
+        want0 = (*decode(*words[0]), 1.0)
+        want1 = (*decode(*words[1]), 1.0)
+        want2 = (*decode(*words[2]), 1.0)
+        for got, want in zip(t0.pixels()[0], want0):
+            self.assertAlmostEqual(want, got, 5)
+        for got, want in zip(t1.pixels()[0], want1):
+            self.assertAlmostEqual(want, got, 3)
+        for got, want in zip(t2.pixels()[0], want2):
+            self.assertAlmostEqual(want, got, 7)
+
 
 class Positions(unittest.TestCase):
     def test_an_invariant_one_is_the_same_from_every_function(self):

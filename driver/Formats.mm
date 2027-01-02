@@ -351,6 +351,7 @@ VkFormat vertex(MTLVertexFormat metal, bool toFloat) {
     CASE(Int1010102Normalized, A2B10G10R10_SNORM_PACK32); CASE(UInt1010102Normalized, A2B10G10R10_UNORM_PACK32);
     CASE(UChar4Normalized_BGRA, B8G8R8A8_UNORM);
     CASE(FloatRG11B10, B10G11R11_UFLOAT_PACK32);
+    case MTLVertexFormatFloatRGB9E5: return toFloat ? VK_FORMAT_R32_UINT : VK_FORMAT_UNDEFINED;
 #undef WORDS
 #undef NORMALIZED
 #undef INTEGERS

@@ -603,6 +603,11 @@ Value Translator::argument(const Input &input) {
         if (input.location() > 30) throw Refusal("The vertex attribute " + input.name() + " has an index above Metal's limit");
         stage.vertexAttributes |= 1u << input.location();
         if (t->isFPOrFPVectorTy()) stage.floatAttributes |= 1u << input.location();
+        if (t->isFPOrFPVectorTy() && (key.rgb9e5Attributes >> input.location() & 1)) {
+            nir_def *packed = nir_load_var(&b, inputVariable(VERT_ATTRIB_GENERIC0 + input.location(), false, 1, &input));
+            nir_def *rgb = nir_format_unpack_r9g9b9e5(&b, packed);
+            return {fit(nir_vector_insert_imm(&b, nir_pad_vec4(&b, rgb), nir_imm_float(&b, 1), 3), t)};
+        }
         return {shaderInput(VERT_ATTRIB_GENERIC0 + input.location(), t, &input)};
     }
     if (kind == "fragment_input") {

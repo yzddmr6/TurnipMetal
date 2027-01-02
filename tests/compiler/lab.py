@@ -17,7 +17,8 @@ class Refused(Exception):
 
 class CompileKey(c.Structure):
     _fields_ = [('stage', c.c_uint8), ('samples', c.c_uint8, 4), ('amplification', c.c_uint8, 2), ('meshed', c.c_uint8, 1), ('flipsPointCoord', c.c_uint8, 1), ('threads', c.c_uint16 * 3),
-                ('takesCommands', c.c_uint32, 1), ('deeperCalls', c.c_uint32, 7), ('colorCodes', c.c_uint32, 24), ('tessellation', c.c_uint8 * 4), ('drawnFormats', c.c_uint32 * 8), ('codedTextures', c.c_uint64), ('varyings', c.c_uint32 * 32)]
+                ('takesCommands', c.c_uint32, 1), ('deeperCalls', c.c_uint32, 7), ('colorCodes', c.c_uint32, 24), ('tessellation', c.c_uint8 * 4), ('drawnFormats', c.c_uint32 * 8), ('codedTextures', c.c_uint64), ('varyings', c.c_uint32 * 32),
+                ('rgb9e5Attributes', c.c_uint32), ('unused', c.c_uint32)]
 
 
 class SamplerState(c.Structure):
@@ -56,11 +57,12 @@ _nir = c.create_string_buffer(64 << 20)
 _gpu = None
 
 
-def compile(bitcode, stage, samples=None, amplification=1, threads=(0, 0, 0), tessellation=(0, 0, 0, 0), color_codes=0, coded_textures=0, varyings=(), takes_commands=False, deeper_calls=0, libraries=(), meshed=False, drawn_formats=()):
+def compile(bitcode, stage, samples=None, amplification=1, threads=(0, 0, 0), tessellation=(0, 0, 0, 0), color_codes=0, coded_textures=0, varyings=(), takes_commands=False, deeper_calls=0, libraries=(), meshed=False, drawn_formats=(), rgb9e5_attributes=0):
     """The NIR of a function and the header that says how to call it. libraries: the bitcode of dynamic libraries. A compute function with
     samples is a tile function."""
     key = CompileKey(stage=stage, samples=int(stage == FRAGMENT) if samples is None else samples, amplification=amplification, threads=(c.c_uint16 * 3)(*threads), tessellation=(c.c_uint8 * 4)(*tessellation),
-                     colorCodes=color_codes, codedTextures=coded_textures, takesCommands=takes_commands, deeperCalls=deeper_calls, meshed=meshed, drawnFormats=(c.c_uint32 * 8)(*drawn_formats), varyings=(c.c_uint32 * 32)(*varyings))
+                     colorCodes=color_codes, codedTextures=coded_textures, takesCommands=takes_commands, deeperCalls=deeper_calls, meshed=meshed, drawnFormats=(c.c_uint32 * 8)(*drawn_formats), varyings=(c.c_uint32 * 32)(*varyings),
+                     rgb9e5Attributes=rgb9e5_attributes)
     header, error = CompiledStage(), c.create_string_buffer(512)
     files = [struct.pack('<4s68x2Q', b'MTLB', 88, len(one)) + one for one in libraries]
     rest = b''.join(struct.pack('<I', len(file)) + file for file in files)

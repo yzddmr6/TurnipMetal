@@ -63,6 +63,8 @@ struct CompileKey {                                    // and after it the files
     VkFormat drawnFormats[8];      // tile function: of the colour attachments that compute functions cannot write, see Tiles; never of sRGB
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
+    uint32_t rgb9e5Attributes;     // vertex: attribute indices fetched as R32_UINT and unpacked from RGB9E5
+    uint32_t unused;
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 3 * attachment & 7); }
     constexpr void setColorCode(unsigned attachment, ColorCode code) { colorCodes |= unsigned(code) << 3 * attachment; }

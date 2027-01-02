@@ -29,14 +29,14 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 2 | 24 | 2 | 1 | 1 | 0 | 2 |
 | Apple 3 | 15 | 1 | 3 | 0 | 0 | 0 |
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
-| Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
+| Apple 5 | 7 | 0 | 2 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
 | Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **102** | **9** | **18** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -120,13 +120,13 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | --- | :---: | --- | --- | --- |
 | Tessellation in indirect command buffers | 🟡 | 着色器不能为命令选择曲面细分管线，步长留空的管线也不行。 | | `indirect-commands.patches` |
 | MetalFX frame interpolation | 🟡 | 还不能用：插出来的是后一帧的画面，一幅 3392×2400 的要 260 毫秒。 | | `metalfx.frame-interpolator`、`metalfx.frame-interpolator-metal-4` |
-| MTLAttributeFormat.floatRGB9E5 and .floatRG11B10 | 🟡 | 顶点属性不支持 floatRGB9E5。 | | `vertex.formats`、`vertex.shared-exponent` |
 | Layered rendering | ✅ | | | `raster.layers` |
 | Indirect tessellation arguments | ✅ | | | `tessellation.patches-counted-by-the-gpu` |
 | Multiple viewports | ✅ | | | `raster.viewport-array` |
 | Stencil feedback | ✅ | | | `stencil.feedback` |
 | Stencil resolve | ✅ | | | `msaa.depth-and-stencil-resolve`、`depth-stencil.resolves-apart` |
 | Nonsquare tile dispatch | ✅ | | | `tile.reduction` |
+| MTLAttributeFormat.floatRGB9E5 and .floatRG11B10 | ✅ | | | `vertex.formats`、`vertex.shared-exponent` |
 
 ### Apple 6
 
