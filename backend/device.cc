@@ -62,9 +62,6 @@ static State *make(io_service_t accelerator) {
     if (!makeDevice(d) || !makeLayout(d))
         return nullptr;
     d->tu = tu_device_from_handle(d->handle);
-    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
-        return nullptr;
     const GpuInfo &info = kernel::info();
     d->limits = {
         .workingSetBytes = info.budget_bytes,
@@ -74,6 +71,9 @@ static State *make(io_service_t accelerator) {
         .cachedMemory = bool(info.flags & GpuInfoCached),
         .rayTracing = tu_physical_device_from_handle(d->physical)->vk.supported_extensions.KHR_acceleration_structure,
     };
+    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
+        return nullptr;
     return d;
 }
 

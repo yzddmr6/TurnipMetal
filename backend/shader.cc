@@ -68,7 +68,7 @@ bool makeKernelPipeline(Device *d, VkPipeline pipeline, uint32_t declaredBytes, 
     const tu_shader *shader = tu_pipeline_from_handle(pipeline)->shaders[MESA_SHADER_COMPUTE];
     constexpr uint32_t more = 16;                      // words of emitForAnyDispatch and for the record's address
     const uint32_t recordWords = align(record.size(), 4), words = shader->state.size + more;
-    if (!allocate(d, sizeof(KernelPipeline) + 4 * (recordWords + words), 64, Storage::Shared, memory)) return false;
+    if (!allocate(d, sizeof(KernelPipeline) + 4 * (recordWords + words), 64, cachedOrShared(d), memory)) return false;
 
     auto *const made = static_cast<KernelPipeline *>(memory->contents);
     auto *const contents = reinterpret_cast<uint32_t *>(made + 1);
@@ -153,7 +153,7 @@ bool makeRenderPipeline(Device *d, const ChosenPipeline &chosen, Allocation *mem
     const auto rounded = [](size_t count) { return align(count, 4); };
     const uint32_t data = rounded(chosen.vertexRecord.size()) + rounded(chosen.fragmentRecord.size()) + rounded(sizeof vertexNumbers / 4) +
                           rounded(std::size(fragmentNumbers));
-    if (!allocate(d, sizeof(shader::RenderPipeline) + 4 * (data + words), 64, Storage::Shared, memory)) return false;
+    if (!allocate(d, sizeof(shader::RenderPipeline) + 4 * (data + words), 64, cachedOrShared(d), memory)) return false;
 
     auto *const made = static_cast<shader::RenderPipeline *>(memory->contents);
     uint32_t *next = reinterpret_cast<uint32_t *>(made + 1);

@@ -62,8 +62,11 @@ static VkResult bo_init(struct tu_device *dev, struct vk_object_base *base, stru
     if (lazy)
         return back(dev, lazy->kgsl.virtual_bo, out);
     uint32_t wanted = 0;
-    if (!(property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+    if (!(property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
         wanted |= GpuBoNoCpu;
+        if (dev->physical_device->has_cached_coherent_memory)
+            wanted |= GpuBoCached;
+    }
     if (property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
         wanted |= GpuBoCached;
     if (flags & TU_BO_ALLOC_GPU_READ_ONLY)
@@ -85,7 +88,8 @@ static void bo_finish(struct tu_device *dev, struct tu_bo *bo) {
 
 static VkResult sparse_vma_init(struct tu_device *dev, struct vk_object_base *base, struct tu_sparse_vma *vma, uint64_t *iova,
                                 enum tu_sparse_vma_flags, uint64_t size, uint64_t, uint64_t) {
-    VkResult result = create(dev, base, {.bytes = size, .source = GpuBoNew, .flags = GpuBoNoCpu | GpuBoUnbacked}, "memoryless",
+    const uint32_t mflags = GpuBoNoCpu | GpuBoUnbacked | (dev->physical_device->has_cached_coherent_memory ? uint32_t(GpuBoCached) : 0u);
+    VkResult result = create(dev, base, {.bytes = size, .source = GpuBoNew, .flags = mflags}, "memoryless",
                              &vma->kgsl.virtual_bo);
     if (result == VK_SUCCESS)
         *iova = vma->kgsl.virtual_bo->iova;

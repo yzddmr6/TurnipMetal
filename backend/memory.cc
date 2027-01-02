@@ -60,7 +60,7 @@ static bool allocateWhole(Device *d, VkDeviceSize bytes, Storage storage, Alloca
     // The CPU zeroes what is used again, so it gets to see private memory too.
     const bool keeps = storage != Storage::Memoryless && bytes <= largestKept;
     const auto &types = state(d).tu->physical_device->memory;
-    const auto wanted = properties(keeps && storage == Storage::Private ? Storage::Shared : storage);
+    const auto wanted = properties(keeps && storage == Storage::Private ? cachedOrShared(d) : storage);
     const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
     if (type == types.type_count)
         return false;
@@ -96,7 +96,9 @@ static void reuse(Device *d, Pool &pool) {
 }
 
 static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
-    Pool &pool = storage == Storage::Cached ? state(d).cached : state(d).writeCombined;
+    const Storage mapped = storage == Storage::Private ? cachedOrShared(d) : storage;
+    const bool useCached = mapped == Storage::Cached;
+    Pool &pool = useCached ? state(d).cached : state(d).writeCombined;
     std::unique_lock lock(pool.mutex);
     reuse(d, pool);
 
@@ -109,9 +111,9 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     }
     if (!address) {
         Allocation whole;
-        if (!allocateWhole(d, blockBytes, storage == Storage::Cached ? storage : Storage::Shared, &whole))
+        if (!allocateWhole(d, blockBytes, useCached ? Storage::Cached : Storage::Shared, &whole))
             return false;
-        block = new Block{.whole = whole, .cached = storage == Storage::Cached};
+        block = new Block{.whole = whole, .cached = useCached};
         util_vma_heap_init(&block->ranges, whole.address, blockBytes);
         pool.blocks.push_back(block);
         address = util_vma_heap_alloc(&block->ranges, taken, std::max(alignment, cacheLine));

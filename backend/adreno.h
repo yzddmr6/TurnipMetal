@@ -34,6 +34,7 @@ Device *open(io_service_t accelerator);
 
 // Shared is write-combined for the CPU, Cached is not. Sparse is addresses, whose pages get memory from bindPages().
 enum class Storage : uint8_t { Private, Shared, Cached, Memoryless, Sparse };
+inline Storage cachedOrShared(const Device *d) { return d->limits.cachedMemory ? Storage::Cached : Storage::Shared; }
 
 struct Block;                                          // memory that small allocations share
 

@@ -17,7 +17,7 @@ std::vector<ArgumentBlock> &pool() {
 
 ArgumentBlock makeBlock(adreno::Device *gpu, size_t bytes) {
     ArgumentBlock block = {};
-    if (!adreno::allocate(gpu, bytes, 4096, adreno::Storage::Shared, &block.memory))
+    if (!adreno::allocate(gpu, bytes, 4096, adreno::cachedOrShared(gpu), &block.memory))
         block.memory = {.bytes = bytes, .contents = operator new(bytes)};
     return block;
 }

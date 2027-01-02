@@ -72,7 +72,7 @@ static void smallAllocationsShareMemory() {
     const unsigned before = fake::calls[GpuMethodBoCreate];
     const Allocation a = allocation(100), b = allocation(100, Storage::Private), c = allocation(100, Storage::Cached), d = allocation(100);
     CHECK(fake::calls[GpuMethodBoCreate] == before + 2);
-    CHECK(a.memory == b.memory && a.memory == d.memory && a.memory != c.memory);
+    CHECK(b.memory == c.memory && a.memory == d.memory && a.memory != c.memory);
     CHECK(a.contents && !b.contents && zeroed(a) && zeroed(c));
     CHECK(a.address / 64 != d.address / 64 && a.address % 64 == 0);
     CHECK(fake::find(a.address)->iova + a.offset == a.address);
@@ -116,7 +116,7 @@ static void aRangeIsReusedOnceTheGpuIsDone(Queue *queue) {
 static void largeAllocationsAreTheKernels(Queue *queue) {
     const Allocation a = allocation(33 << 20, Storage::Private);
     const fake::Bo *bo = fake::find(a.address);
-    CHECK(bo->iova == a.address && !a.offset && !a.contents && bo->flags == GpuBoNoCpu);
+    CHECK(bo->iova == a.address && !a.offset && !a.contents && bo->flags == (GpuBoNoCpu | GpuBoCached));
     CHECK(setPurgeable(device, a, Purgeable::Volatile) == Purgeable::Keep && bo->state == GpuBoVolatile);
     CHECK(setPurgeable(device, a, Purgeable::Keep) == Purgeable::Volatile);
     CHECK(setPurgeable(device, a, Purgeable::Empty) == Purgeable::Keep);
@@ -144,7 +144,8 @@ static void largeAllocationsAreTheKernels(Queue *queue) {
 
 static void whatIsKeptIsUsedAgain(Queue *queue) {
     constexpr VkDeviceSize page = 16 << 10, piece = 1 << 20;
-    const Allocation a = allocation(piece + 1), b = allocation(piece + 5 * page, Storage::Private), c = allocation(piece, Storage::Cached);
+    const Allocation a = allocation(piece + 1, Storage::Cached);
+    const Allocation b = allocation(piece + 5 * page, Storage::Private), c = allocation(piece, Storage::Shared);
     CHECK(a.bytes == piece + page && fake::find(a.address)->bytes == a.bytes && !b.contents);
     memset(a.contents, 1, a.bytes);
     memset(fake::find(b.address)->memory, 1, b.bytes);
@@ -154,17 +155,17 @@ static void whatIsKeptIsUsedAgain(Queue *queue) {
     for (const Allocation &each : {b, a, c})
         CHECK(keep(device, each));
 
-    const Allocation early = allocation(piece);        // while the GPU may still use them
+    const Allocation early = allocation(piece, Storage::Cached);   // while the GPU may still use them
     CHECK(early.address != a.address && early.address != b.address);
     fake::finish(1);
     unsigned made = fake::calls[GpuMethodBoCreate];
-    const Allocation best = allocation(piece, Storage::Private), next = allocation(piece);
+    const Allocation best = allocation(piece, Storage::Private), next = allocation(piece, Storage::Cached);
     CHECK(best.address == a.address && best.bytes == a.bytes && !best.contents);
     CHECK(next.address == b.address && zeroed(next) && fake::calls[GpuMethodBoCreate] == made);
     const char *memory = fake::find(best.address)->memory;
     CHECK(std::all_of(memory, memory + best.bytes, [](char byte) { return !byte; }));
-    const Allocation smaller = allocation(piece - 9 * page, Storage::Cached);           // of 55 pages: 64 are too many
-    const Allocation fits = allocation(piece - 7 * page, Storage::Cached);
+    const Allocation smaller = allocation(piece - 9 * page, Storage::Shared);           // of 55 pages: 64 are too many
+    const Allocation fits = allocation(piece - 7 * page, Storage::Shared);
     CHECK(smaller.address != c.address && fits.address == c.address);
 
     CHECK(!keep(device, allocation(33 << 20)) && !keep(device, allocation(100)));

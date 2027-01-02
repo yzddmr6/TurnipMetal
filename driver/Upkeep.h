@@ -14,7 +14,7 @@ struct ArgumentBlock {
 };
 
 struct Slice {
-    void *contents;                                    // write combined: written in order, never read
+    void *contents;                                    // cached when supported, else write combined: written in order, never read
     uint64_t address;
 };
 
