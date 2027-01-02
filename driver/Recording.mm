@@ -37,6 +37,7 @@ void Recording::step(adreno::Step step, uint64_t record, uint32_t width, uint32_
 void Recording::step(adreno::Step step, uint64_t record, const adreno::Dispatch &grid) {
     steps++;
     if (!adreno::step(device->_gpu, commands(), step, record, grid)) failWithoutMemoryFor(@"a pipeline");
+    wrote(bit(UnitCompute));
 }
 
 void Recording::failWith(NSError *error) {
@@ -98,14 +99,17 @@ void Recording::close() {
     VkCommandBuffer last = VK_NULL_HANDLE;
     for (const Segment &segment : _segments)
         if (segment.commands) last = segment.commands;
-    if (last) adreno::writeTimestamp(last, _times.address + offsetof(Times, end), true);
-    else if (_segments.empty()) _segments.emplace_back();
+    if (!last && _segments.empty()) _segments.emplace_back();
     // What later command buffers find in memory is what this one left there, so no hazard reaches from one into the next.
-    Barrier everything;
-    everything.add(everyUnit, everyUnit);
+    // Recording the trailing barrier before the end timestamp lets writeTimestamp share its WFI instead of draining twice.
+    const Barrier pending = hazards.take();
     for (const Segment &segment : _segments) {
         if (!segment.commands) continue;
-        record(segment.commands, everything);
+        Barrier trailing;
+        if (segment.commands == last) trailing = pending;
+        if (segment.written) trailing.add(segment.written, everyUnit);
+        record(segment.commands, trailing);
+        if (segment.commands == last) adreno::writeTimestamp(last, _times.address + offsetof(Times, end), true);
         if (vkEndCommandBuffer(segment.commands) != VK_SUCCESS) failWithoutMemoryFor(@"commands");
     }
     if (upkeep.lacksMemory()) failWithoutMemoryFor(@"arguments");

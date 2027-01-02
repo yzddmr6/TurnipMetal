@@ -23,6 +23,7 @@ struct Segment {
     QueueCall _Nullable call;                          // before all of it
     VkCommandBuffer _Nullable commands;
     std::vector<adreno::EventPoint> waits, signals;
+    Units written;                                     // units that encoded writes in commands
 };
 
 class Recording {
@@ -32,6 +33,9 @@ public:
 
     VkCommandBuffer commands();                        // to record in, outside any render pass
     void recordBarrier() { record(commands(), hazards.take()); }        // in front of the current scope
+    void wrote(Units units) {
+        if (!_segments.empty() && _segments.back().commands) _segments.back().written |= units;
+    }
     // Does STEP in the current scope with the record at that address, and says what memory it reads and writes, where that is known.
     void step(adreno::Step step, uint64_t record, uint32_t width, uint32_t height, std::initializer_list<AdrenoMemory *_Nullable> read = {},
               AdrenoMemory *_Nullable written = nil);

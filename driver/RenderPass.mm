@@ -428,6 +428,16 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
         vkCmdEndRendering(commands);
+        Units written = 0;
+        forEachAttachment([&](const Attachment &one) {
+            if ((one.texture && !one.texture.isMemoryless && one.store != MTLStoreActionDontCare) ||
+                (one.resolveTexture && resolves(one.store)))
+                written |= bit(UnitAttachment);
+        });
+        if (matters) written |= bit(UnitVertex) | bit(UnitFragment);
+        if (!tiles.empty()) written |= bit(UnitCompute) | bit(UnitFragment);
+        if (zeroed.bytes || picks(_depth) || picks(_stencil)) written |= bit(UnitTransfer);
+        if (written) recording.wrote(written);
         if (picks(_depth) || picks(_stencil)) resolvePicked(recording);
         targets.writeBack(recording);
         for (PassPart *part : parts) part->copies.writeBack(recording);
@@ -444,6 +454,7 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         if (_accumulates) hazards.readArguments();
         recording.recordBarrier();
         recording.upkeep.retain(_visibility);
+        recording.wrote(bit(UnitTransfer));
     }
     for (PassPart *part : parts) {
         for (const PassPart::Query &query : part->queries) {

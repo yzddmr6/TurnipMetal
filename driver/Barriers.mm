@@ -41,18 +41,23 @@ Units everyUnitOf(MTLStages stages) {
 
 void record(VkCommandBuffer commands, const Barrier &barrier, VkDependencyFlags flags) {
     VkMemoryBarrier2 barriers[UnitCount];
+    Units targets[UnitCount];
     uint32_t count = 0;
     for (int from = 0; from < UnitCount; from++) {
-        if (!barrier.waits[from]) continue;
-        VkMemoryBarrier2 &one = barriers[count++] = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            .srcStageMask = synchronization[from].stages,
-            .srcAccessMask = synchronization[from].writes,
-        };
-        forEachBit(barrier.waits[from], [&](unsigned to) {
-            one.dstStageMask |= synchronization[to].stages;
-            one.dstAccessMask |= synchronization[to].reads | synchronization[to].writes;
-        });
+        const Units to = barrier.waits[from];
+        if (!to) continue;
+        uint32_t at = 0;
+        while (at < count && targets[at] != to) at++;
+        if (at == count) {
+            targets[count] = to;
+            VkMemoryBarrier2 &one = barriers[count++] = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            forEachBit(to, [&](unsigned unit) {
+                one.dstStageMask |= synchronization[unit].stages;
+                one.dstAccessMask |= synchronization[unit].reads | synchronization[unit].writes;
+            });
+        }
+        barriers[at].srcStageMask |= synchronization[from].stages;
+        barriers[at].srcAccessMask |= synchronization[from].writes;
     }
     if (!count) return;
     const VkDependencyInfo info = {

@@ -111,6 +111,7 @@ void Transfers::copy(AdrenoBuffer *source, AdrenoBuffer *destination, std::span<
     order(source, destination);
     for (const auto &[from, to, bytes] : regions)
         adreno::copy(_recording.commands(), source->_address + from, destination->_address + to, bytes);
+    _recording.wrote(bit(UnitTransfer));
 }
 
 // Writes copies of PATTERN: the GPU fills whole words, and has the rest copied.
@@ -123,6 +124,7 @@ void Transfers::fill(AdrenoBuffer *buffer, NSRange range, uint32_t pattern) {
     if (lastWord > firstWord) adreno::fill(commands, {buffer->_address + firstWord, lastWord - firstWord}, pattern);
     for (const auto &[from, to] : {std::pair(begin, firstWord), std::pair(lastWord, end)})
         if (from != to) adreno::copy(commands, _recording.upkeep.copy(&pattern, sizeof pattern).address, buffer->_address + from, to - from);
+    _recording.wrote(bit(UnitTransfer));
 }
 
 // ---- textures
@@ -142,6 +144,7 @@ bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size,
     if (!describe(destination, source, size, options, &region)) return false;
     order(source.buffer, destination.texture);
     adreno::copy(_recording.commands(), source.buffer->_address + source.offset, destination.texture->_image, region);
+    _recording.wrote(bit(UnitTransfer));
     return true;
 }
 bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size, MTLBlitOption options) {
@@ -159,6 +162,7 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
     if (!describe(source, destination, size, options, &region)) return false;
     order(source.texture, destination.buffer);
     adreno::copy(_recording.commands(), source.texture->_image, destination.buffer->_address + destination.offset, region);
+    _recording.wrote(bit(UnitTransfer));
     return true;
 }
 
@@ -174,10 +178,12 @@ void Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination, const st
             vkCmdBlitImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region, VK_FILTER_NEAREST);
         }
+        _recording.wrote(bit(UnitTransfer));
         return;
     }
     vkCmdCopyImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL,
                    uint32_t(regions.size()), regions.data());
+    _recording.wrote(bit(UnitTransfer));
 }
 bool Transfers::copy(const Place &source, const Place &destination, MTLSize size) {
     if (!canCopy(source.texture, destination.texture)) return false;
@@ -225,6 +231,7 @@ void Transfers::generateMipmaps(AdrenoTexture *texture) {
         };
         vkCmdBlitImage(_recording.commands(), texture->_image, VK_IMAGE_LAYOUT_GENERAL, texture->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region,
                        VK_FILTER_LINEAR);
+        _recording.wrote(bit(UnitTransfer));
     }
 }
 

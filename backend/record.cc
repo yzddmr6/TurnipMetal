@@ -141,12 +141,17 @@ void addResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint6
     tu_cs_emit_qw(cs, scratch);
 }
 
-// As tu_CmdWriteTimestamp2 does it.
+// As tu_CmdWriteTimestamp2 does it. When outside a render pass with pending flushes, emit them here so the timestamp shares their WFI.
 void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
     if (afterWork) {
-        tu_cs_emit_wfi(cs);
+        bool waited = false;
+        if (!cmd->state.pass && cmd->state.cache.flush_bits) {
+            waited = (cmd->state.cache.flush_bits & TU_CMD_FLAG_WAIT_FOR_IDLE) != 0;
+            TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
+        }
+        if (!waited) tu_cs_emit_wfi(cs);
         tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
         tu_cs_emit(cs, 1);
     }

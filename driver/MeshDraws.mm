@@ -164,6 +164,7 @@ void runMeshes(Recording &recording, std::span<const MeshDraw> draws) {
     Barrier drawn;                                     // and what else they wrote is there for the fragments
     drawn.add(bit(UnitCompute), bit(UnitCommand) | bit(UnitVertex) | bit(UnitFragment));
     record(recording.commands(), drawn);
+    recording.wrote(bit(UnitCompute));
 }
 
 // ---- encoding

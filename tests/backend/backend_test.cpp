@@ -2420,6 +2420,72 @@ static void aCommandBufferIsUsedAgain(Queue *queue) {
     recycle(device, buffer);
 }
 
+static void endTimestampSharesPendingWfi(Queue *queue) {
+    const Allocation out = allocation(16);
+    const auto collect = [&](auto body) {
+        VkCommandBuffer buffer = commands();
+        // Skip the two CP_WAIT_FOR_IDLE packets emitted by tu_init_hw() at command buffer begin.
+        writeTimestamp(buffer, out.address, false);
+        body(buffer);
+        CHECK(run(queue, buffer));
+        bool started = false;
+        std::vector<uint32_t> opcodes;
+        std::vector<uint32_t> barriers;
+        Streams streams([&](const Packet &packet) {
+            if (!started) {
+                started = packet.opcode == CP_REG_TO_MEM;
+                return;
+            }
+            if (packet.opcode == CP_WAIT_FOR_IDLE || packet.opcode == CP_BARRIER || packet.opcode == CP_REG_TO_MEM)
+                opcodes.push_back(packet.opcode);
+            if (packet.opcode == CP_BARRIER && packet.payload.size() == 1) barriers.push_back(packet.payload[0]);
+        });
+        streams.run(fake::jobs.back());
+        recycle(device, buffer);
+        return std::pair(opcodes, barriers);
+    };
+
+    const VkMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+    };
+    const VkDependencyInfo dependency = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    };
+
+    const auto [shared, sharedBarriers] = collect([&](VkCommandBuffer buffer) {
+        vkCmdPipelineBarrier2(buffer, &dependency);
+        writeTimestamp(buffer, out.address + 8, true);
+    });
+    CHECK(shared == (std::vector<uint32_t>{CP_WAIT_FOR_IDLE, CP_BARRIER, CP_REG_TO_MEM}));
+    CHECK(sharedBarriers == (std::vector<uint32_t>{1}));
+
+    const auto [after, afterBarriers] = collect([&](VkCommandBuffer buffer) {
+        writeTimestamp(buffer, out.address + 8, true);
+        vkCmdPipelineBarrier2(buffer, &dependency);
+    });
+    CHECK(after == (std::vector<uint32_t>{CP_WAIT_FOR_IDLE, CP_BARRIER, CP_REG_TO_MEM, CP_WAIT_FOR_IDLE}));
+    CHECK(afterBarriers == (std::vector<uint32_t>{1}));
+
+    const auto [alone, aloneBarriers] = collect([&](VkCommandBuffer buffer) {
+        writeTimestamp(buffer, out.address + 8, true);
+    });
+    CHECK(alone == (std::vector<uint32_t>{CP_WAIT_FOR_IDLE, CP_BARRIER, CP_REG_TO_MEM}));
+    CHECK(aloneBarriers == (std::vector<uint32_t>{1}));
+
+    const auto [start, startBarriers] = collect([&](VkCommandBuffer buffer) {
+        writeTimestamp(buffer, out.address + 8, false);
+    });
+    CHECK(start == (std::vector<uint32_t>{CP_REG_TO_MEM}));
+    CHECK(startBarriers.empty());
+    free(device, out);
+}
+
 static size_t threads() { return std::distance(std::filesystem::directory_iterator("/proc/self/task"), {}); }
 
 /* A thread that was joined may still be listed for a moment. */
@@ -2498,6 +2564,7 @@ int main(int, char **arguments) {
     oneOfTwoIsEnough(queue);
     aClosedQueueFinishesItsJobs();
     aCommandBufferIsUsedAgain(queue);
+    endTimestampSharesPendingWfi(queue);
     CHECK(endsWith(alone));
     fake::loseGpu();
     CHECK(lost(device));

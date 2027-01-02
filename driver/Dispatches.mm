@@ -119,6 +119,7 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
         _arguments.written();
     }
     adreno::dispatch(commands, dispatch);
+    _recording.wrote(bit(UnitCompute));
 }
 
 void Dispatches::dispatchThreadgroups(MTLSize threadgroups, MTLSize threads) {
@@ -181,6 +182,7 @@ void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
     if (_region) copyRegion(at + offsetof(shader::DispatchCommand, grid.region));
     bindForCommands(kernel, true);
     adreno::dispatch(commands, {memory.address, layout.stride, 0, 1}, fitting->_forCommands);
+    _recording.wrote(bit(UnitCompute));
 }
 
 // Everything the dispatches of COMMANDS need besides themselves, and the encoder's PIPELINE when they inherit it; false when it is none of
@@ -212,7 +214,10 @@ bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
     if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
     const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
     const shader::KernelPipeline *pipeline;
-    if (range.length && prepareToExecute(commands, nil, &pipeline)) adreno::dispatch(_recording.commands(), some, pipeline);
+    if (range.length && prepareToExecute(commands, nil, &pipeline)) {
+        adreno::dispatch(_recording.commands(), some, pipeline);
+        _recording.wrote(bit(UnitCompute));
+    }
     return true;
 }
 bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -221,6 +226,7 @@ bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, Adren
     const shader::KernelPipeline *pipeline;
     if (!prepareToExecute(commands, memory, &pipeline)) return true;
     adreno::dispatch(_recording.commands(), rangeFromGPU(commands, range, _recording.upkeep), pipeline);
+    _recording.wrote(bit(UnitCompute));
     return true;
 }
 

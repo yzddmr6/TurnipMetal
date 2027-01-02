@@ -519,6 +519,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     recording.hazards.access(_memory, 0, bit(UnitTransfer));
     recording.recordBarrier();
     adreno::copy(recording.commands(), _source->_address + _bufferOffset, _image, self.wholeCopy);
+    recording.wrote(bit(UnitTransfer));
 }
 
 - (void)writeBackIn:(Recording &)recording {
@@ -529,6 +530,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     recording.hazards.access(_source->_memory, 0, bit(UnitTransfer));
     recording.recordBarrier();
     adreno::copy(recording.commands(), _image, _source->_address + _bufferOffset, self.wholeCopy);
+    recording.wrote(bit(UnitTransfer));
 }
 
 // ---- showing it to shaders and render passes
