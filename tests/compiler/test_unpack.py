@@ -191,6 +191,46 @@ store i32 %out, ptr addrspace(1) %po, align 4''', 2)
                 asm_nk = disasm(src_nk, debug=dbg)
                 self.assertNotIn('unpack_2x16', asm_nk)
 
+    def test_high_register_pressure_keeps_unpack_sources_in_half_range(self):
+        """With >24 full registers live, killed unpack sources still prefer r0..r23 so unpack stays free."""
+        # Keep 21 <4 x i32> values (84 full regs, plus addresses/temps > 24 vec4) live across 8 packed unpacks.
+        lines = []
+        for i in range(21):
+            lines.append(f'%kidx{i} = add i32 %t, {i * 37}')
+            lines.append(f'%kgep{i} = getelementptr <4 x i32>, ptr addrspace(1) %b0, i32 %kidx{i}')
+            lines.append(f'%kv{i} = load <4 x i32>, ptr addrspace(1) %kgep{i}, align 16')
+        for j in range(8):
+            lines.append(f'%uidx{j} = add i32 %t, {1000 + j}')
+            lines.append(f'%up{j} = getelementptr i32, ptr addrspace(1) %b1, i32 %uidx{j}')
+            lines.append(f'%ux{j} = load i32, ptr addrspace(1) %up{j}, align 4')
+            lines.append(f'%uh{j} = bitcast i32 %ux{j} to <2 x half>')
+            lines.append(f'%ulo{j} = extractelement <2 x half> %uh{j}, i32 0')
+            lines.append(f'%uhi{j} = extractelement <2 x half> %uh{j}, i32 1')
+            lines.append(f'%uf0_{j} = fpext half %ulo{j} to float')
+            lines.append(f'%uf1_{j} = fpext half %uhi{j} to float')
+            lines.append(f'%us{j} = fadd fast float %uf0_{j}, %uf1_{j}')
+        facc = '%us0'
+        for j in range(1, 8):
+            lines.append(f'%fa{j} = fadd fast float {facc}, %us{j}')
+            facc = f'%fa{j}'
+        lines.append(f'%fb = bitcast float {facc} to i32')
+        lines.append('%fb0 = insertelement <4 x i32> undef, i32 %fb, i32 0')
+        lines.append('%fb1 = insertelement <4 x i32> %fb0, i32 %fb, i32 1')
+        lines.append('%fb2 = insertelement <4 x i32> %fb1, i32 %fb, i32 2')
+        lines.append('%fbv = insertelement <4 x i32> %fb2, i32 %fb, i32 3')
+        for i in range(21):
+            lines.append(f'%ks{i} = mul <4 x i32> %kv{i}, %fbv')
+            lines.append(f'%kp{i} = getelementptr <4 x i32>, ptr addrspace(1) %b2, i32 %kidx{i}')
+            lines.append(f'store <4 x i32> %ks{i}, ptr addrspace(1) %kp{i}, align 16')
+        src = compute('\n'.join(lines), 3)
+        asm = disasm(src)
+        self.assertNotIn('unpack_2x16', asm)
+        m = re.search(r'(\d+) full,', asm)
+        self.assertIsNotNone(m, asm)
+        self.assertGreater(int(m[1]), 24)
+        self.assertEqual(0, len(re.findall(r'\bcov\.u32u16\b', asm)), asm)
+        self.assertEqual(0, len(re.findall(r'\bshr\.b\s+hr', asm)), asm)
+
 
 if __name__ == '__main__':
     unittest.main()

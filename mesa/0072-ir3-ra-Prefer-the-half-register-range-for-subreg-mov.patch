@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mgt <lwzbill@foxmail.com>
+Date: Sat, 2 Jan 2027 18:41:33 +0800
+Subject: [PATCH] ir3/ra: Prefer the half-register range for subreg-move
+ sources
+
+In mergedregs mode, half registers only alias the bottom half of the full
+register file (r0..r23, RA_HALF_SIZE = 192 half-units).  When a shader's
+full register budget exceeds RA_HALF_SIZE, round-robin allocation places
+some full GPRs into r24..r47, where try_allocate_src_subreg() cannot reuse
+them even when they are killed at a subreg move.
+
+When ctx->full.size > RA_HALF_SIZE, mark full GPR defs killed by a subreg
+move (and their immediate OPC_META_SPLIT parent vectors) and try finding a
+free gap inside [0, RA_HALF_SIZE) without evicting or disturbing the
+full-file round-robin cursor when it is above RA_HALF_SIZE, falling back
+to [0, file_size) when the lower half is full.
+
+Co-Authored-By: Gemini 2.5 Pro <noreply@google.com>
+---
+ src/freedreno/ir3/ir3_ra.c | 58 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index f217237..e86aa0b 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -358,6 +358,7 @@ struct ra_ctx {
+    struct ra_interval *intervals;
+    struct ra_block_state *blocks;
+ 
++   BITSET_WORD *subreg_move_srcs;
+    bool merged_regs;
+ };
+ 
+@@ -1364,6 +1365,18 @@ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+    return (physreg_t)~0;
+ }
+ 
++static physreg_t
++find_best_gap_capped(struct ra_ctx *ctx, struct ra_file *file,
++                     struct ir3_register *dst, unsigned cap, unsigned size,
++                     unsigned alignment)
++{
++   unsigned saved_start = file->start;
++   physreg_t reg = find_best_gap(ctx, file, dst, cap, size, alignment);
++   if (saved_start >= cap)
++      file->start = saved_start;
++   return reg;
++}
++
+ static physreg_t
+ try_allocate_src(struct ra_ctx *ctx, struct ra_file *file,
+                  struct ir3_register *reg)
+@@ -1491,6 +1504,9 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+    }
+ 
+    unsigned file_size = reg_file_size(file, reg);
++   bool prefer_half_range = ctx->subreg_move_srcs && file == &ctx->full &&
++                            file_size > RA_HALF_SIZE &&
++                            BITSET_TEST(ctx->subreg_move_srcs, reg->name);
+    if (reg->merge_set && reg->merge_set->preferred_reg != (physreg_t)~0) {
+       physreg_t preferred_reg =
+          reg->merge_set->preferred_reg + reg->merge_set_offset;
+@@ -1521,9 +1537,17 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+    unsigned size = reg_size(reg);
+    if (reg->merge_set && reg->merge_set->preferred_reg == (physreg_t)~0 &&
+        size < reg->merge_set->size) {
+-      physreg_t best_reg = find_best_gap(ctx, file, reg, file_size,
++      physreg_t best_reg = (physreg_t)~0u;
++      if (prefer_half_range) {
++         best_reg = find_best_gap_capped(ctx, file, reg, RA_HALF_SIZE,
+                                          reg->merge_set->size,
+                                          reg->merge_set->alignment);
++      }
++      if (best_reg == (physreg_t)~0u) {
++         best_reg = find_best_gap(ctx, file, reg, file_size,
++                                  reg->merge_set->size,
++                                  reg->merge_set->alignment);
++      }
+       if (best_reg != (physreg_t)~0u) {
+          best_reg += reg->merge_set_offset;
+          return best_reg;
+@@ -1537,10 +1561,19 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+     */
+    if (is_sfu(reg->instr) || is_alu(reg->instr)) {
+       physreg_t src_reg = try_allocate_src(ctx, file, reg);
+-      if (src_reg != (physreg_t)~0)
++      if (src_reg != (physreg_t)~0 &&
++          (!prefer_half_range || src_reg + size <= RA_HALF_SIZE))
+          return src_reg;
+    }
+ 
++   if (prefer_half_range) {
++      physreg_t half_reg =
++         find_best_gap_capped(ctx, file, reg, RA_HALF_SIZE, size,
++                              reg_elem_size(reg));
++      if (half_reg != (physreg_t)~0u)
++         return half_reg;
++   }
++
+    physreg_t best_reg =
+       find_best_gap(ctx, file, reg, file_size, size, reg_elem_size(reg));
+    if (best_reg != (physreg_t)~0u) {
+@@ -2913,6 +2946,27 @@ ir3_ra(struct ir3_shader_variant *v)
+    unsigned full_limit = v->mergedregs ? RA_FULL_SIZE : limit_pressure.full;
+ 
+    ctx->full.size = calc_target_full_pressure(v, max_pressure.full, full_limit);
++
++   if (ctx->merged_regs && ctx->full.size > RA_HALF_SIZE) {
++      ctx->subreg_move_srcs =
++         rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(live->definitions_count));
++      foreach_block (block, &v->ir->block_list) {
++         foreach_instr (instr, &block->instr_list) {
++            if (ir3_is_subreg_move(instr) != IR3_SUBREG_MOVE_NONE &&
++                ra_reg_is_src(instr->srcs[0]) &&
++                (instr->srcs[0]->flags & IR3_REG_KILL)) {
++               struct ir3_register *def = instr->srcs[0]->def;
++               BITSET_SET(ctx->subreg_move_srcs, def->name);
++               if (def->instr->opc == OPC_META_SPLIT &&
++                   ra_reg_is_src(def->instr->srcs[0]) &&
++                   reg_size(def->instr->srcs[0]->def) <= RA_HALF_SIZE) {
++                  BITSET_SET(ctx->subreg_move_srcs,
++                             def->instr->srcs[0]->def->name);
++               }
++            }
++         }
++      }
++   }
+    assert(ctx->full.size <= full_limit);
+    assert(ctx->full.size >= max_pressure.full);
+    d("full size: %u", ctx->full.size);
+-- 
+2.55.0
+
