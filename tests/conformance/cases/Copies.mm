@@ -254,3 +254,131 @@ CASE("copy.optimize-and-synchronize") {
     expect(bytes[1023] == 0x11 && bytes[1024] == 0x22 && bytes[2047] == 0x22 && bytes[2048] == 0x11, @"a managed buffer lost a write: %x %x %x %x",
            bytes[1023], bytes[1024], bytes[2047], bytes[2048]);
 }
+
+CASE("copy.fast-resource-loading") {
+    // MTLIOCommandQueue loads raw and compressed files into CPU memory, shared/private buffers and private textures, ordered with GPU queues
+    // through a shared event.
+    struct TempFile {
+        NSURL *url;
+        explicit TempFile(NSString *suffix)
+            : url([NSURL fileURLWithPath:[NSTemporaryDirectory()
+                                             stringByAppendingPathComponent:[NSString stringWithFormat:@"turnipmetal-io-%d-%@", getpid(), suffix]]]) {}
+        ~TempFile() { [[NSFileManager defaultManager] removeItemAtURL:url error:nil]; }
+    };
+
+    constexpr size_t fileBytes = 16384;
+    std::vector<uint8_t> source = noise(fileBytes, 77);
+    TempFile rawFile(@"raw.bin"), compressedFile(@"lzfse.bin");
+    NSError *error = nil;
+    require([[NSData dataWithBytes:source.data() length:source.size()] writeToURL:rawFile.url options:NSDataWritingAtomic error:&error],
+            @"could not write raw fixture: %@", error);
+
+    MTLIOCompressionContext compression =
+        MTLIOCreateCompressionContext(compressedFile.url.fileSystemRepresentation, MTLIOCompressionMethodLZFSE, 65536);
+    require(compression, @"could not create LZFSE compression context");
+    MTLIOCompressionContextAppendData(compression, source.data(), source.size());
+    require(MTLIOFlushAndDestroyCompressionContext(compression) == MTLIOCompressionStatusComplete, @"could not flush LZFSE fixture");
+
+    id<MTLIOFileHandle> rawHandle = [device newIOFileHandleWithURL:rawFile.url error:&error];
+    require(rawHandle, @"newIOFileHandleWithURL failed: %@", error);
+    id<MTLIOFileHandle> compressedHandle = [device newIOFileHandleWithURL:compressedFile.url compressionMethod:MTLIOCompressionMethodLZFSE error:&error];
+    require(compressedHandle, @"compressed newIOFileHandleWithURL failed: %@", error);
+
+    // Default maxCommandsInFlight (0) exercises Metal's device-limit worker count.
+    MTLIOCommandQueueDescriptor *concurrentDescriptor = [MTLIOCommandQueueDescriptor new];
+    concurrentDescriptor.type = MTLIOCommandQueueTypeConcurrent;
+    id<MTLIOCommandQueue> concurrentQueue = [device newIOCommandQueueWithDescriptor:concurrentDescriptor error:&error];
+    require(concurrentQueue, @"concurrent IO queue failed: %@", error);
+
+    MTLIOCommandQueueDescriptor *serialDescriptor = [MTLIOCommandQueueDescriptor new];
+    serialDescriptor.type = MTLIOCommandQueueTypeSerial;
+    id<MTLIOCommandQueue> serialQueue = [device newIOCommandQueueWithDescriptor:serialDescriptor error:&error];
+    require(serialQueue, @"serial IO queue failed: %@", error);
+
+    constexpr size_t sharedOffset = 128, sharedSize = 4096, sharedSrcOffset = 256;
+    constexpr size_t privateSize = 4096, privateSrcOffset = 4096;
+    constexpr size_t rawOffset = 1024, rawSize = 1536;
+    constexpr NSUInteger texW = 32, texH = 16, regionX = 5, regionY = 3, regionW = 19, regionH = 9;
+    constexpr size_t texSrcRow = 96, texSrcOffset = 8192;
+
+    id<MTLBuffer> sharedBuffer = buffer(sharedOffset + sharedSize + 128);
+    memset(sharedBuffer.contents, 0x5a, sharedBuffer.length);
+    id<MTLBuffer> privateBuffer = buffer(privateSize, MTLResourceStorageModePrivate);
+    id<MTLBuffer> statusBuffer = buffer(16);
+    std::vector<uint8_t> rawMemory(rawSize, 0x3c);
+
+    id<MTLTexture> privateTexture = texture(textureDescriptor(MTLPixelFormatRGBA8Uint, texW, texH));
+    std::vector<uint32_t> sentinel(texW * texH, 0xdeadbeefu);
+    fill(privateTexture, sentinel.data(), 4);
+
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(event, @"no shared event");
+    id<MTLCommandQueue> signalQueue = [device newCommandQueue];
+    id<MTLCommandQueue> readbackQueue = [device newCommandQueue];
+    require(signalQueue && readbackQueue, @"no GPU queues");
+
+    // GPU queue 1 signals event=1 -> IO waits event=1, loads CPU/shared/private/texture, barrier, writes status, signals event=2 -> GPU queue 2
+    // waits event=2 and copies the private resources out.
+    id<MTLIOCommandBuffer> ioCommands = [concurrentQueue commandBuffer];
+    require(ioCommands, @"no IO command buffer");
+    [ioCommands waitForEvent:event value:1];
+    [ioCommands loadBytes:rawMemory.data() size:rawSize sourceHandle:rawHandle sourceHandleOffset:rawOffset];
+    [ioCommands loadBuffer:sharedBuffer offset:sharedOffset size:sharedSize sourceHandle:rawHandle sourceHandleOffset:sharedSrcOffset];
+    [ioCommands loadBuffer:privateBuffer offset:0 size:privateSize sourceHandle:rawHandle sourceHandleOffset:privateSrcOffset];
+    [ioCommands loadTexture:privateTexture slice:0 level:0 size:MTLSizeMake(regionW, regionH, 1) sourceBytesPerRow:texSrcRow
+        sourceBytesPerImage:texSrcRow * regionH destinationOrigin:MTLOriginMake(regionX, regionY, 0) sourceHandle:rawHandle
+         sourceHandleOffset:texSrcOffset];
+    [ioCommands addBarrier];
+    [ioCommands copyStatusToBuffer:statusBuffer offset:0];
+    [ioCommands signalEvent:event value:2];
+    [ioCommands commit];
+
+    id<MTLBuffer> privateReadback = buffer(privateSize);
+    id<MTLBuffer> textureReadback = buffer(texW * texH * 4);
+    id<MTLCommandBuffer> readback = [readbackQueue commandBuffer];
+    [readback encodeWaitForEvent:event value:2];
+    id<MTLBlitCommandEncoder> encoder = [readback blitCommandEncoder];
+    [encoder copyFromBuffer:privateBuffer sourceOffset:0 toBuffer:privateReadback destinationOffset:0 size:privateSize];
+    [encoder copyFromTexture:privateTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(texW, texH, 1)
+                    toBuffer:textureReadback destinationOffset:0 destinationBytesPerRow:texW * 4 destinationBytesPerImage:texW * texH * 4];
+    [encoder endEncoding];
+    [readback commit];
+
+    id<MTLCommandBuffer> kickoff = [signalQueue commandBuffer];
+    [kickoff encodeSignalEvent:event value:1];
+    [kickoff commit];
+
+    [readback waitUntilCompleted];
+    [ioCommands waitUntilCompleted];
+    require(ioCommands.status == MTLIOStatusComplete, @"IO command buffer status is %ld (%@)", long(ioCommands.status), ioCommands.error);
+    require(readback.status == MTLCommandBufferStatusCompleted, @"readback failed: %@", readback.error);
+    expect(*contents<uint64_t>(statusBuffer) == MTLIOStatusComplete, @"copied status is %llu, not %ld",
+           (unsigned long long)*contents<uint64_t>(statusBuffer), long(MTLIOStatusComplete));
+    expect(event.signaledValue == 2, @"shared event is %llu, not 2", (unsigned long long)event.signaledValue);
+
+    expect(!memcmp(rawMemory.data(), source.data() + rawOffset, rawSize), @"loadBytes wrote wrong data");
+    const uint8_t *sharedBytes = contents<uint8_t>(sharedBuffer);
+    for (size_t i = 0; i < sharedBuffer.length; i++) {
+        uint8_t want = i >= sharedOffset && i < sharedOffset + sharedSize ? source[sharedSrcOffset + (i - sharedOffset)] : 0x5a;
+        require(sharedBytes[i] == want, @"shared buffer byte %zu is %#x, not %#x", i, sharedBytes[i], want);
+    }
+    expect(!memcmp(privateReadback.contents, source.data() + privateSrcOffset, privateSize), @"private buffer loadBuffer wrote wrong data");
+
+    const uint32_t *texels = contents<uint32_t>(textureReadback);
+    for (NSUInteger y = 0; y < texH; y++)
+        for (NSUInteger x = 0; x < texW; x++) {
+            uint32_t want = 0xdeadbeefu;
+            if (x >= regionX && x < regionX + regionW && y >= regionY && y < regionY + regionH)
+                memcpy(&want, source.data() + texSrcOffset + (y - regionY) * texSrcRow + (x - regionX) * 4, 4);
+            require(texels[y * texW + x] == want, @"private texture (%lu, %lu) is %#x, not %#x", x, y, texels[y * texW + x], want);
+        }
+
+    // LZFSE-compressed file on the serial queue.
+    id<MTLBuffer> compressedBuffer = buffer(4096);
+    id<MTLIOCommandBuffer> serialCommands = [serialQueue commandBuffer];
+    [serialCommands loadBuffer:compressedBuffer offset:0 size:4096 sourceHandle:compressedHandle sourceHandleOffset:2048];
+    [serialCommands commit];
+    [serialCommands waitUntilCompleted];
+    require(serialCommands.status == MTLIOStatusComplete, @"compressed IO status is %ld (%@)", long(serialCommands.status), serialCommands.error);
+    expect(!memcmp(compressedBuffer.contents, source.data() + 2048, 4096), @"compressed loadBuffer wrote wrong data");
+}

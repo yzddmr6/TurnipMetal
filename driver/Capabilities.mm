@@ -55,6 +55,9 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
         .maxFenceInstances = 32768, .maxViewportCount = 16, .maxCustomSamplePositions = 8,
         .maxVertexAmplificationFactor = 2, .maxVertexAmplificationCount = 2,
         .maxTextureBufferWidth = 1 << 27, .maxComputeAttributes = 31,
+        // _MTLIOCommandQueue starts half this many worker threads by default (and clamps explicit requests to it), so zero leaves every
+        // committed IO command buffer pending forever, while 16 gives 8 default workers and leaves headroom under libdispatch's 64-thread limit.
+        .maxIOCommandsInFlight = 16,
         .maxAccelerationStructureLevels = 32, .maxConstantBufferArguments = 31,
         .maxBufferLength = gpu->limits.maxBufferBytes,
     };
