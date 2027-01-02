@@ -1089,3 +1089,130 @@ kernel void run(texture_buffer<uint, access::read_write> halves [[texture(0)]], 
         require(contents<uint32_t>(words)[64 + i] == swapped, @"texel %u is %#x, not %#x", i, contents<uint32_t>(words)[64 + i], swapped);
     }
 }
+
+CASE("texture.block-read") {
+    // 2x1 and 1x2 block reads on 2D, 2D array, depth, read_write, texture buffer and sparse textures.
+    constexpr NSUInteger width = 8, height = 6;
+    MTLTextureDescriptor *desc = textureDescriptor(MTLPixelFormatR32Float, width, height, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> flat = texture(desc);
+    std::vector<float> flatData(width * height);
+    for (NSUInteger y = 0; y < height; y++)
+        for (NSUInteger x = 0; x < width; x++) flatData[y * width + x] = float(y * 100 + x + 1);
+    fill(flat, flatData.data(), 4);
+
+    MTLTextureDescriptor *arrayDesc = [desc copy];
+    arrayDesc.textureType = MTLTextureType2DArray;
+    arrayDesc.arrayLength = 2;
+    id<MTLTexture> layers = texture(arrayDesc);
+    for (NSUInteger slice = 0; slice < 2; slice++) {
+        std::vector<float> sliceData(width * height);
+        for (NSUInteger i = 0; i < width * height; i++) sliceData[i] = float((slice + 1) * 1000 + i);
+        fill(layers, sliceData.data(), 4, 0, slice);
+    }
+
+    MTLTextureDescriptor *depthDesc = textureDescriptor(MTLPixelFormatDepth32Float, width, height, MTLTextureUsageShaderRead);
+    id<MTLTexture> depth = texture(depthDesc);
+    std::vector<float> depthData(width * height);
+    for (NSUInteger i = 0; i < width * height; i++) depthData[i] = float(i + 1) / float(width * height + 1);
+    fill(depth, depthData.data(), 4);
+
+    id<MTLBuffer> bufStorage = buffer(width * 4);
+    for (NSUInteger i = 0; i < width; i++) contents<float>(bufStorage)[i] = float(50 + i);
+    MTLTextureDescriptor *bufDesc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:width
+        resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> texBuf = [bufStorage newTextureWithDescriptor:bufDesc offset:0 bytesPerRow:width * 4];
+    require(texBuf, @"no texture buffer");
+
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = static_cast<MTLLanguageVersion>((4 << 16) | 1);
+    NSError *error;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void run(texture2d<float, access::read_write> flat [[texture(0)]], texture2d_array<float> layers [[texture(1)]],
+                depth2d<float> depth [[texture(2)]], texture_buffer<float> tb [[texture(3)]],
+                device float *out [[buffer(0)]]) {
+    constexpr sampler edge(address::clamp_to_edge);
+    auto h21 = flat.block_read<2, 1>(int2(2, 3));
+    auto v12 = flat.block_read<1, 2>(edge, int2(1, 0), int2(2, 1));
+    auto clamped = flat.block_read<2, 1>(edge, int2(7, 4));
+    auto arr = layers.block_read<1, 2>(int2(3, 2), 1);
+    auto dz = depth.block_read<2, 1>(int2(4, 1));
+    auto lin = tb.block_read<2, 1>(5);
+    out[0] = h21.value<0, 0>().x;
+    out[1] = h21.value<1, 0>().x;
+    out[2] = v12.value<0, 0>().x;
+    out[3] = v12.value<0, 1>().x;
+    out[4] = clamped.value<0, 0>().x;
+    out[5] = clamped.value<1, 0>().x;
+    out[6] = arr.value<0, 0>().x;
+    out[7] = arr.value<0, 1>().x;
+    out[8] = dz.value<0, 0>();
+    out[9] = dz.value<1, 0>();
+    out[10] = lin.value<0, 0>().x;
+    out[11] = lin.value<1, 0>().x;
+}
+)metal" options:options error:&error];
+    if (!made) refused(@"no Metal 4.1: %@", error.localizedDescription);
+    id<MTLComputePipelineState> state = kernel(made);
+    id<MTLBuffer> out = buffer(12 * sizeof(float));
+    dispatch(state, MTLSizeMake(1, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setTexture:flat atIndex:0];
+        [encoder setTexture:layers atIndex:1];
+        [encoder setTexture:depth atIndex:2];
+        [encoder setTexture:texBuf atIndex:3];
+        [encoder setBuffer:out offset:0 atIndex:0];
+    });
+    const float wanted[12] = {
+        303, 304,
+        104, 204,
+        408, 408,
+        2000 + 2 * width + 3, 2000 + 3 * width + 3,
+        depthData[1 * width + 4], depthData[1 * width + 5],
+        55, 56,
+    };
+    for (int i = 0; i < 12; i++) expect(contents<float>(out)[i] == wanted[i], @"result %d is %g, not %g", i, contents<float>(out)[i], wanted[i]);
+
+    // Sparse 2x1 block read across a mapped / unmapped tile edge.
+    MTLHeapDescriptor *heapDesc = [MTLHeapDescriptor new];
+    heapDesc.type = MTLHeapTypeSparse;
+    heapDesc.storageMode = MTLStorageModePrivate;
+    heapDesc.size = 4 * device.sparseTileSizeInBytes;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:heapDesc];
+    require(heap, @"no sparse heap");
+    const MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D pixelFormat:MTLPixelFormatR32Float sampleCount:1];
+    MTLTextureDescriptor *sparseDesc = textureDescriptor(MTLPixelFormatR32Float, tile.width * 2, tile.height,
+                                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    sparseDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> sparseTex = [heap newTextureWithDescriptor:sparseDesc];
+    require(sparseTex, @"no sparse texture");
+    submit(^(id<MTLCommandBuffer> commands) {
+        id<MTLResourceStateCommandEncoder> encoder = [commands resourceStateCommandEncoder];
+        [encoder updateTextureMapping:sparseTex mode:MTLSparseTextureMappingModeMap region:MTLRegionMake2D(0, 0, 1, 1) mipLevel:0 slice:0];
+        [encoder endEncoding];
+    });
+    fill(sparseTex, std::vector<float>(sparseTex.width * sparseTex.height, 7.5f).data(), 4);
+    id<MTLComputePipelineState> sparseState = kernel(library(@R"metal(
+kernel void run(texture2d<float> image [[texture(0)]], constant uint &edge [[buffer(0)]],
+                device float *values [[buffer(1)]], device uint *resident [[buffer(2)]]) {
+    auto b = image.sparse_block_read<2, 1>(int2(edge - 1, 3));
+    values[0] = b.value<0, 0>().x;
+    values[1] = b.value<1, 0>().x;
+    resident[0] = b.resident<0, 0>();
+    resident[1] = b.resident<1, 0>();
+}
+)metal", options));
+    const uint32_t edgeX = uint32_t(tile.width);
+    id<MTLBuffer> edgeBuf = buffer(std::vector<uint32_t>{edgeX});
+    id<MTLBuffer> sparseVal = buffer(2 * sizeof(float)), sparseRes = buffer(2 * sizeof(uint32_t));
+    dispatch(sparseState, MTLSizeMake(1, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setTexture:sparseTex atIndex:0];
+        [encoder setBuffer:edgeBuf offset:0 atIndex:0];
+        [encoder setBuffer:sparseVal offset:0 atIndex:1];
+        [encoder setBuffer:sparseRes offset:0 atIndex:2];
+    });
+    expect(contents<float>(sparseVal)[0] == 7.5f && contents<float>(sparseVal)[1] == 0.0f,
+           @"sparse values (%g, %g), not (7.5, 0)", contents<float>(sparseVal)[0], contents<float>(sparseVal)[1]);
+    expect(contents<uint32_t>(sparseRes)[0] == 1 && contents<uint32_t>(sparseRes)[1] == 0,
+           @"sparse residency (%u, %u), not (1, 0)", contents<uint32_t>(sparseRes)[0], contents<uint32_t>(sparseRes)[1]);
+}

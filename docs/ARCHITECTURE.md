@@ -282,7 +282,7 @@ Snapintosh 的 [SnapMetal](https://github.com/Snapintosh/SnapMetal) 介于后两
 - 除一个通道开始和结束的时间戳以外的 GPU 计数器，以及稀疏贴图的访问计数；
 - 只舍入一次的 `fma()`：这块 GPU 的乘加舍入两次，半精度的 `a * b + c` 也是，末位可能和 Apple GPU 不同。
 
-GPU 家族报告 Apple 1–7、Mac 1–2、Mac Catalyst 1–2、Common 1–3 和 Metal 3–4。合成器只看到 Apple 1–3：它从 Apple 4 起改用的背景模糊，在这个 GPU 上要两倍以上的时间。一代里还缺的功能列在[功能覆盖](COVERAGE.md)，不影响其余部分：用到它的函数在创建管线时得到写明原因的错误，不会画错。Apple 7 缺的是 2 × 1 与 1 × 2 的块读取和通用地址空间。
+GPU 家族报告 Apple 1–7、Mac 1–2、Mac Catalyst 1–2、Common 1–3 和 Metal 3–4。合成器只看到 Apple 1–3：它从 Apple 4 起改用的背景模糊，在这个 GPU 上要两倍以上的时间。一代里还缺的功能列在[功能覆盖](COVERAGE.md)，不影响其余部分：用到它的函数在创建管线时得到写明原因的错误，不会画错。Apple 7 缺的是通用地址空间。
 
 ## 来源与致谢
 

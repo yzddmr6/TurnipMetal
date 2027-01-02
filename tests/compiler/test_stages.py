@@ -603,6 +603,106 @@ done:
                                 extra=[('ptr addrspace(1) %t', f'!"air.texture", !"air.location_index", i32 0, i32 1, !"air.{access}"')])
             self.assertEqual(asks, '.rck' in machine_code(source))
 
+    def test_block_reads_of_two_texels(self):
+        """2x1 and 1x2 block reads across 2D, 2D array, 1D, texture buffer, depth and read_write textures, with offsets and edge clamping."""
+        heap = lab.Heap()
+        flat = heap.texture(1, R32F, 4, 4, 4)
+        lab.upload(flat, struct.pack('<16f', *[float(y * 10 + x + 1) for y in range(4) for x in range(4)]))
+        layers = heap.texture(5, R32F, 4, 4, 4, layers=2)
+        for layer in range(2):
+            lab.upload(layers, struct.pack('<16f', *[float((layer + 1) * 100 + y * 10 + x) for y in range(4) for x in range(4)]), layer=layer)
+        line = heap.texture(0, R32F, 4, 4, 1)
+        lab.upload(line, struct.pack('<4f', 11.0, 22.0, 33.0, 44.0))
+        texbuf, heap.next = heap.next, heap.next + 2
+        lab.gpu().gpu_texel_buffer(texbuf, R32F, struct.pack('<4f', 5.0, 6.0, 7.0, 8.0), 16, lab.c.byref(lab.c.c_void_p()))
+        edge = heap.sampler(lab.SamplerState(minFilter=0, magFilter=0, mipmapMode=0, addressU=2, addressV=2, addressW=2, maxAnisotropy=1, mipmapped=0))
+        declarations = """declare ptr addrspace(2) @air.get_read_sampler()
+declare void @air.block_read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32, ptr, ptr, <2 x i32>)
+declare void @air.block_read_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, <2 x i32>, i32, i32, ptr, ptr, <2 x i32>)
+declare void @air.block_read_texture_1d.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, i32, ptr, ptr, <2 x i32>)
+declare void @air.block_read_texture_buffer_1d.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, ptr, ptr, <2 x i32>)
+declare void @air.block_read_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32, ptr, ptr, <2 x i32>)"""
+        body = """%rs = call ptr addrspace(2) @air.get_read_sampler()
+%c = alloca [2 x <4 x float>]
+%d = alloca [2 x float]
+%nest = alloca [2 x [1 x <4 x float>]]
+%c1 = getelementptr [2 x <4 x float>], ptr %c, i64 0, i64 1
+%d1 = getelementptr [2 x float], ptr %d, i64 0, i64 1
+%n1 = getelementptr [2 x [1 x <4 x float>]], ptr %nest, i64 0, i64 1, i64 0
+call void @air.block_read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> <i32 1, i32 2>, <2 x i32> zeroinitializer, i32 0, i32 1, ptr %nest, ptr null, <2 x i32> <i32 2, i32 1>)
+%a0 = load <4 x float>, ptr %nest
+%a1 = load <4 x float>, ptr %n1
+%ax = extractelement <4 x float> %a0, i32 0
+%ay = extractelement <4 x float> %a1, i32 0
+%axm = fmul float %ax, 1000.0
+%r0 = fadd float %axm, %ay
+call void @air.block_read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> <i32 1, i32 0>, <2 x i32> <i32 1, i32 1>, i32 0, i32 3, ptr %c, ptr null, <2 x i32> <i32 1, i32 2>)
+%v0 = load <4 x float>, ptr %c
+%v1 = load <4 x float>, ptr %c1
+%vx = extractelement <4 x float> %v0, i32 0
+%vy = extractelement <4 x float> %v1, i32 0
+%vxm = fmul float %vx, 1000.0
+%r1 = fadd float %vxm, %vy
+call void @air.block_read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> <i32 3, i32 2>, <2 x i32> zeroinitializer, i32 0, i32 1, ptr %c, ptr null, <2 x i32> <i32 2, i32 1>)
+%e0 = load <4 x float>, ptr %c
+%e1 = load <4 x float>, ptr %c1
+%ex = extractelement <4 x float> %e0, i32 0
+%ey = extractelement <4 x float> %e1, i32 0
+%exm = fmul float %ex, 1000.0
+%r2 = fadd float %exm, %ey
+call void @air.block_read_texture_2d_array.v4f32(ptr addrspace(1) %u, ptr addrspace(2) %rs, <2 x i32> <i32 2, i32 1>, i32 1, <2 x i32> zeroinitializer, i32 0, i32 1, ptr %c, ptr null, <2 x i32> <i32 1, i32 2>)
+%l0 = load <4 x float>, ptr %c
+%l1 = load <4 x float>, ptr %c1
+%lx = extractelement <4 x float> %l0, i32 0
+%ly = extractelement <4 x float> %l1, i32 0
+%lxm = fmul float %lx, 1000.0
+%r3 = fadd float %lxm, %ly
+call void @air.block_read_texture_1d.v4f32(ptr addrspace(1) %w, ptr addrspace(2) %rs, i32 1, i32 0, i32 1, ptr %c, ptr null, <2 x i32> <i32 2, i32 1>)
+%o0 = load <4 x float>, ptr %c
+%o1 = load <4 x float>, ptr %c1
+%ox = extractelement <4 x float> %o0, i32 0
+%oy = extractelement <4 x float> %o1, i32 0
+%oxm = fmul float %ox, 1000.0
+%r4 = fadd float %oxm, %oy
+call void @air.block_read_texture_buffer_1d.v4f32(ptr addrspace(1) %tb, ptr addrspace(2) %rs, i32 2, i32 1, ptr %c, ptr null, <2 x i32> <i32 2, i32 1>)
+%t0 = load <4 x float>, ptr %c
+%t1 = load <4 x float>, ptr %c1
+%tx = extractelement <4 x float> %t0, i32 0
+%ty = extractelement <4 x float> %t1, i32 0
+%txm = fmul float %tx, 1000.0
+%r5 = fadd float %txm, %ty
+call void @air.block_read_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> <i32 0, i32 3>, <2 x i32> zeroinitializer, i32 0, i32 1, ptr %d, ptr null, <2 x i32> <i32 2, i32 1>)
+%z0 = load float, ptr %d
+%z1 = load float, ptr %d1
+%zxm = fmul float %z0, 1000.0
+%r6 = fadd float %zxm, %z1"""
+        source = air.kernel(body, [], ['float'] * 7, declarations, extra=[
+            ('ptr addrspace(1) %t', '!"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write"'),
+            ('ptr addrspace(1) %u', '!"air.texture", !"air.location_index", i32 1, i32 1, !"air.read"'),
+            ('ptr addrspace(1) %w', '!"air.texture", !"air.location_index", i32 2, i32 1, !"air.read"'),
+            ('ptr addrspace(1) %tb', '!"air.texture", !"air.location_index", i32 3, i32 1, !"air.read"'),
+            ('ptr addrspace(2) %s', '!"air.sampler", !"air.location_index", i32 0, i32 1')])
+        nir, header = lab.compile(air.assemble(source), lab.COMPUTE)
+        out = [lab.Buffer(bytes(4)) for _ in range(7)]
+        lab.dispatch(nir, header, lab.record(header, heap, {n: o.address for n, o in enumerate(out)}, {0: flat, 1: layers, 2: line, 3: texbuf}, {0: edge}), (1, 1, 1), (1, 1, 1))
+        self.assertEqual([22023.0, 13023.0, 24024.0, 212222.0, 22033.0, 7008.0, 31032.0], [struct.unpack('<f', o.bytes())[0] for o in out])
+
+        for (access, number), sparse in itertools.product({'read': 1, 'read_write': 3}.items(), (False, True)):
+            nack_decl = '%n = alloca [2 x i8]\n' if sparse else ''
+            nack_arg = 'ptr %n' if sparse else 'ptr null'
+            nack_read = '%n1 = getelementptr [2 x i8], ptr %n, i64 0, i64 1\n%s0 = load i8, ptr %n\n%s1 = load i8, ptr %n1\n%s = or i8 %s0, %s1' if sparse else '%s = add i8 0, 0'
+            ir = air.kernel(f"""%rs = call ptr addrspace(2) @air.get_read_sampler()
+%c = alloca [2 x <4 x float>]
+{nack_decl}call void @air.block_read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> <i32 1, i32 1>, <2 x i32> zeroinitializer, i32 0, i32 {number}, ptr %c, {nack_arg}, <2 x i32> <i32 2, i32 1>)
+%v = load <4 x float>, ptr %c
+%r0 = extractelement <4 x float> %v, i32 0
+{nack_read}
+%r1 = zext i8 %s to i32""", [], ['float', 'i32'],
+                            'declare ptr addrspace(2) @air.get_read_sampler()\ndeclare void @air.block_read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32, ptr, ptr, <2 x i32>)',
+                            extra=[('ptr addrspace(1) %t', f'!"air.texture", !"air.location_index", i32 0, i32 1, !"air.{access}"')])
+            with self.subTest(access=access, sparse=sparse):
+                self.assertEqual(sparse, '.rck' in machine_code(ir))
+
     def test_a_read_goes_no_further_than_the_edge(self):
         """Only with a sampler that says clamp_to_edge, after the offset, and at the level's own size. Without one it finds zero outside."""
         heap = lab.Heap()

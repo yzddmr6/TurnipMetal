@@ -170,7 +170,11 @@ void Translator::assignArguments() {
     auto add = [&](const shader::SamplerState &state) { if (!llvm::is_contained(samplers, state)) samplers.push_back(state); };
     for (auto &[sampler, state] : entry.samplers) addSamplers(sampler, state, add);
     if (a.codedTextures) add(plain(VK_FILTER_LINEAR));
-    auto readsCube = [](const llvm::Function &f) { return !f.use_empty() && (f.getName().starts_with("air.read_texture_cube") || f.getName().starts_with("air.read_depth_cube")); };
+    auto readsCube = [](const llvm::Function &f) {
+        auto name = f.getName();
+        return !f.use_empty() && (name.starts_with("air.read_texture_cube") || name.starts_with("air.read_depth_cube") ||
+                                  name.starts_with("air.block_read_texture_cube") || name.starts_with("air.block_read_depth_cube"));
+    };
     if (llvm::any_of(module.functions(), readsCube)) add(plain(VK_FILTER_NEAREST));
     if (samplers.size() > 16) throw Refusal("The function has more than 16 constexpr samplers");
     llvm::copy(samplers, stage.constantSampler);
