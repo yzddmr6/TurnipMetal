@@ -199,14 +199,14 @@ class Orders(unittest.TestCase):
                 self.assertEqual(fences, self.fences(instruction))
 
     def test_of_metal(self):
-        """Whether its functions ask for acquire, 2, or for all, 5, they get a fence on both sides."""
+        """Each AIR memory order emits only the fences it asks for."""
         declarations = '''declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
 declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
 declare i32 @air.atomic.global.load.i32(ptr addrspace(1), i32, i32, i1)
 declare void @air.atomic.global.store.i32(ptr addrspace(1), i32, i32, i32, i1)
 declare i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1), ptr, i32, i32, i32, i32, i1)
 '''
-        for order, fences in ((0, (0, 0, 0)), (2, (1, 1, 1)), (5, (1, 1, 1))):
+        for order, fences in ((0, (0, 0, 0)), (2, (0, 1, 1)), (3, (1, 0, 0)), (4, (1, 1, 1)), (5, (1, 1, 1))):
             for call in (f'%r0 = call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %cell, i32 1, i32 {order}, i32 2, i1 true)',
                          f'%r0 = call i32 @air.atomic.global.load.i32(ptr addrspace(1) %cell, i32 {order}, i32 2, i1 true)',
                          f'call void @air.atomic.global.store.i32(ptr addrspace(1) %cell, i32 1, i32 {order}, i32 2, i1 true)\n%r0 = add i32 0, 0',

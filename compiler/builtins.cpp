@@ -468,7 +468,28 @@ Value fenceTexture(const Call &c) {
 }
 
 // atomic.<global|local>.<operation>[.<sign>].<type>, whose last operands are the memory order, a second one for an exchange that fails, the scope
-// and whether it is volatile. Each order but the relaxed one, which is 0, counts as the strongest.
+// and whether it is volatile. Map C++11/AIR memory orders (0=relaxed, 1=consume, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst) directly.
+llvm::AtomicOrdering airOrder(std::optional<uint64_t> value) {
+    if (!value) return llvm::AtomicOrdering::SequentiallyConsistent;
+    switch (*value) {
+    case 0: return llvm::AtomicOrdering::Monotonic;
+    case 1:
+    case 2: return llvm::AtomicOrdering::Acquire;
+    case 3: return llvm::AtomicOrdering::Release;
+    case 4: return llvm::AtomicOrdering::AcquireRelease;
+    default: return llvm::AtomicOrdering::SequentiallyConsistent;
+    }
+}
+llvm::AtomicOrdering mergeOrders(llvm::AtomicOrdering a, llvm::AtomicOrdering b) {
+    if (a == llvm::AtomicOrdering::SequentiallyConsistent || b == llvm::AtomicOrdering::SequentiallyConsistent)
+        return llvm::AtomicOrdering::SequentiallyConsistent;
+    const bool rel = llvm::isReleaseOrStronger(a) || llvm::isReleaseOrStronger(b);
+    const bool acq = llvm::isAcquireOrStronger(a) || llvm::isAcquireOrStronger(b);
+    if (rel && acq) return llvm::AtomicOrdering::AcquireRelease;
+    if (rel) return llvm::AtomicOrdering::Release;
+    if (acq) return llvm::AtomicOrdering::Acquire;
+    return llvm::AtomicOrdering::Monotonic;
+}
 Value atomic(const Call &c) {
     using Change = llvm::AtomicRMWInst;
     static const std::unordered_map<std::string_view, Change::BinOp> changes = {
@@ -480,8 +501,8 @@ Value atomic(const Call &c) {
     if (memory != "global" && memory != "local") c.refuse();
     auto *t = operation == "store" ? c.operand(1)->getType() : c.call.getType()->isVoidTy() ? c.operand(1)->getType() : c.call.getType();
     const bool exchange = operation == "cmpxchg.weak";
-    const bool relaxed = c.constant(c.count() - 3) == 0 && (!exchange || c.constant(c.count() - 4) == 0);
-    const auto order = relaxed ? llvm::AtomicOrdering::Monotonic : llvm::AtomicOrdering::SequentiallyConsistent;
+    const auto tail = airOrder(c.constant(c.count() - 3));
+    const auto order = exchange ? mergeOrders(airOrder(c.constant(c.count() - 4)), tail) : tail;
     if (operation == "load" || operation == "store") {
         auto *cell = c.t.deref(c.operand(0), t);
         return c.t.ordered(order, cell->modes, [&] {
