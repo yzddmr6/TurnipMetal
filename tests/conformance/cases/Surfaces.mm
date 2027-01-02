@@ -344,6 +344,20 @@ fragment float4 f(float4 position [[position]], texture2d<float> image [[texture
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         });
         expectPixels(seen, what, ^Color(int x, int) { return want(x); }, 0.002f);
+
+        const Color plain = {0.25f, 0.75f, 0.5f, 1.f};
+        id<MTLTexture> other = target(width, height);
+        const std::vector<Color> values(width * height, plain);
+        fill(other, values.data(), sizeof(Color));
+        render(passTo(seen), ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setRenderPipelineState:state];
+            for (NSUInteger x = 0; x < width; x++) {
+                [encoder setFragmentTexture:(x & 1) ? image : other atIndex:0];
+                [encoder setScissorRect:{x, 0, 1, height}];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+        });
+        expectPixels(seen, what, ^Color(int x, int) { return (x & 1) ? want(x) : plain; }, 0.002f);
         CFRelease(surface);
     };
 

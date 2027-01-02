@@ -303,22 +303,28 @@ bool Draws::prepare(const Topology &topology, bool meshed) {
         return false;
     }
     if (_pipelineChanged || _colorMapChanged || _fragment.changed()) {
-        // The fragment function is compiled for the textures that hold codes.
-        AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
-        if (!fitting) return false;
-        const VkPipeline wanted = [fitting pipelineForRates:_pass.rates() != nil tenBitColors:tenBitColors()];
-        if (!wanted) {
-            _recording.failWithoutMemoryFor(@"a pipeline");
-            return false;
-        }
-        if (wanted != _bound) {
-            vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
-            _bound = wanted;
+        const uint64_t coded = _fragment->coded(_pipeline->_fragment.arguments);
+        const bool rates = _pass.rates() != nil;
+        // A rated pipeline can be missing temporarily. Retry it even when the arguments use the same texture formats.
+        if (_pipelineChanged || _colorMapChanged || !_bound || rates ||
+            _boundFragment->arguments.codedTextures != coded) {
+            AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:coded in:_recording];
+            if (!fitting) return false;
+            const VkPipeline wanted = [fitting pipelineForRates:rates tenBitColors:tenBitColors()];
+            if (!wanted) {
+                _recording.failWithoutMemoryFor(@"a pipeline");
+                return false;
+            }
+            if (wanted != _bound) {
+                vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+                _bound = wanted;
+            }
+            _boundFragment = &fitting->_fragment;
         }
         shader::PassArguments pass = {};
-        if (fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
-        if (fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
-        writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, &pass);
+        if (_boundFragment->arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
+        if (_boundFragment->arguments.readsTiles && !(pass.tiles = tiles())) return false;
+        writeArguments(_fragment, *_boundFragment, shader::Stage::Fragment, &pass);
     }
     if (!meshed && (_pipelineChanged || _vertex.changed())) {
         if (_vertex->coded(_pipeline->_vertex.arguments)) {

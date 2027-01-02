@@ -100,6 +100,7 @@ private:
     AdrenoRenderPipeline *__unsafe_unretained _Nullable _pipeline = nil;
     bool _pipelineChanged = false, _colorMapChanged = false;
     VkPipeline _bound = VK_NULL_HANDLE;
+    const StageInterface *_Nullable _boundFragment = nullptr;  // owned by the retained pipeline or one of its variants
     VkPrimitiveTopology _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     BoundArguments _vertex{vertex}, _fragment{fragment};
     uint32_t _viewports = 0, _scissorsSet = 0;
