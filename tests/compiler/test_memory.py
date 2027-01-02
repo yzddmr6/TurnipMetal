@@ -434,6 +434,255 @@ store ptr addrspace(2) %c, ptr %x1
                 lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: results.address, 1: buffer.address}), (1, 1, 1), (6, 1, 1))
                 self.assertEqual(want, air.unpack('i32', results.bytes()))
 
+    def test_generic_address_space(self):
+        """Generic pointers (addrspace(8)) across private, static/dynamic threadgroup, device, and null: loads, stores, GEP,
+        downcasts, memory storage, memcpy/memset, atomics, comparisons, and air.is_*_pointer predicates."""
+        declarations = '''@tg = internal addrspace(3) global [4 x i32] undef, align 4
+declare i1 @air.is_device_pointer(ptr addrspace(8))
+declare i1 @air.is_threadgroup_pointer(ptr addrspace(8))
+declare i1 @air.is_thread_pointer(ptr addrspace(8))
+declare void @air.wg.barrier(i32, i32)
+declare void @llvm.memcpy.p8.p8.i64(ptr addrspace(8), ptr addrspace(8), i64, i1)
+declare void @llvm.memset.p8.i64(ptr addrspace(8), i8, i64, i1)
+
+define internal i32 @classify(ptr addrspace(8) %p) noinline {
+%d = call i1 @air.is_device_pointer(ptr addrspace(8) %p)
+%g = call i1 @air.is_threadgroup_pointer(ptr addrspace(8) %p)
+%t = call i1 @air.is_thread_pointer(ptr addrspace(8) %p)
+%di = zext i1 %d to i32
+%gi = zext i1 %g to i32
+%ti = zext i1 %t to i32
+%gs = shl i32 %gi, 1
+%ds = shl i32 %di, 2
+%a = or i32 %ti, %gs
+%b = or i32 %a, %ds
+ret i32 %b
+}
+
+define internal i32 @mutate_and_read(ptr addrspace(8) %p, i32 %delta) noinline {
+%p1 = getelementptr i32, ptr addrspace(8) %p, i64 1
+%old = load i32, ptr addrspace(8) %p1
+%new = add i32 %old, %delta
+store i32 %new, ptr addrspace(8) %p1
+%back = getelementptr i32, ptr addrspace(8) %p1, i64 -1
+%v0 = load i32, ptr addrspace(8) %back
+%sum = add i32 %v0, %new
+ret i32 %sum
+}
+
+define internal i32 @downcast_read(ptr addrspace(8) %p) noinline {
+%is_t = call i1 @air.is_thread_pointer(ptr addrspace(8) %p)
+br i1 %is_t, label %t, label %not_t
+t:
+%tp = addrspacecast ptr addrspace(8) %p to ptr
+%tv = load i32, ptr %tp
+ret i32 %tv
+not_t:
+%is_g = call i1 @air.is_threadgroup_pointer(ptr addrspace(8) %p)
+br i1 %is_g, label %g, label %not_g
+g:
+%gp = addrspacecast ptr addrspace(8) %p to ptr addrspace(3)
+%gv = load i32, ptr addrspace(3) %gp
+ret i32 %gv
+not_g:
+%is_d = call i1 @air.is_device_pointer(ptr addrspace(8) %p)
+br i1 %is_d, label %d, label %none
+d:
+%dp = addrspacecast ptr addrspace(8) %p to ptr addrspace(1)
+%dv = load i32, ptr addrspace(1) %dp
+ret i32 %dv
+none:
+ret i32 -1
+}
+'''
+        body = '''%local = alloca [2 x i32], align 4
+%l0 = getelementptr [2 x i32], ptr %local, i64 0, i64 0
+%l1 = getelementptr [2 x i32], ptr %local, i64 0, i64 1
+store i32 10, ptr %l0
+store i32 20, ptr %l1
+%is0 = icmp eq i32 %i, 0
+br i1 %is0, label %init, label %sync
+init:
+store i32 100, ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 0)
+store i32 200, ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 1)
+store i32 0, ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 2)
+store i32 0, ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 3)
+store i32 1000, ptr addrspace(3) %dyn_tg
+%dt1 = getelementptr i32, ptr addrspace(3) %dyn_tg, i64 1
+store i32 2000, ptr addrspace(3) %dt1
+br label %sync
+sync:
+call void @air.wg.barrier(i32 2, i32 1)
+
+; Build generic pointers from all 4 sources (including ConstantExpr addrspacecast of @tg) + null.
+%gp_priv = addrspacecast ptr %local to ptr addrspace(8)
+%gp_dyn = addrspacecast ptr addrspace(3) %dyn_tg to ptr addrspace(8)
+%gp_dev = addrspacecast ptr addrspace(1) %dev to ptr addrspace(8)
+%slots = alloca [5 x ptr addrspace(8)], align 8
+%s0 = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i64 0
+%s1 = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i64 1
+%s2 = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i64 2
+%s3 = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i64 3
+%s4 = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i64 4
+store ptr addrspace(8) %gp_priv, ptr %s0
+store ptr addrspace(8) addrspacecast (ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 0) to ptr addrspace(8)), ptr %s1
+store ptr addrspace(8) %gp_dyn, ptr %s2
+store ptr addrspace(8) %gp_dev, ptr %s3
+store ptr addrspace(8) null, ptr %s4
+%si = getelementptr [5 x ptr addrspace(8)], ptr %slots, i64 0, i32 %i
+%p = load ptr addrspace(8), ptr %si
+
+; Also verify threadgroup offset 0 != null and post-GEP classify.
+%tg_nz = icmp ne ptr addrspace(8) addrspacecast (ptr addrspace(3) @tg to ptr addrspace(8)), null
+%c_p = call i32 @classify(ptr addrspace(8) %p)
+%p_gep = getelementptr i32, ptr addrspace(8) %p, i64 1
+%c_gep = call i32 @classify(ptr addrspace(8) %p_gep)
+%is_null = icmp eq ptr addrspace(8) %p, null
+%c_ok = select i1 %is_null, i32 %c_p, i32 %c_gep
+%nz_bit = select i1 %tg_nz, i32 8, i32 0
+%r0 = or i32 %c_ok, %nz_bit
+
+; Load/store + negative GEP + downcast through generic pointer.
+br i1 %is_null, label %skip_rw, label %do_rw
+do_rw:
+%sum = call i32 @mutate_and_read(ptr addrspace(8) %p, i32 5)
+%dc = call i32 @downcast_read(ptr addrspace(8) %p)
+br label %after_rw
+skip_rw:
+%dc_null = call i32 @downcast_read(ptr addrspace(8) %p)
+br label %after_rw
+after_rw:
+%r1 = phi i32 [ %sum, %do_rw ], [ -1, %skip_rw ]
+%r2 = phi i32 [ %dc, %do_rw ], [ %dc_null, %skip_rw ]
+
+; Generic atomic add on threadgroup (even threads) vs device (odd threads) + generic memcpy/memset.
+%odd = trunc i32 %i to i1
+%dev_atom = getelementptr i32, ptr addrspace(1) %dev, i64 2
+%ga_dev = addrspacecast ptr addrspace(1) %dev_atom to ptr addrspace(8)
+%ga = select i1 %odd, ptr addrspace(8) %ga_dev, ptr addrspace(8) addrspacecast (ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 2) to ptr addrspace(8))
+%old_a = atomicrmw add ptr addrspace(8) %ga, i32 1 monotonic
+call void @air.wg.barrier(i32 2, i32 1)
+%copy_dst = alloca [2 x i32], align 4
+%cd = addrspacecast ptr %copy_dst to ptr addrspace(8)
+call void @llvm.memset.p8.i64(ptr addrspace(8) align 4 %cd, i8 0, i64 8, i1 false)
+br i1 %is_null, label %after_cp, label %do_cp
+do_cp:
+call void @llvm.memcpy.p8.p8.i64(ptr addrspace(8) align 4 %cd, ptr addrspace(8) align 4 %p, i64 8, i1 false)
+br label %after_cp
+after_cp:
+%c1p = getelementptr [2 x i32], ptr %copy_dst, i64 0, i64 1
+%c1 = load i32, ptr %c1p
+%tg_cnt = load i32, ptr addrspace(3) getelementptr inbounds ([4 x i32], ptr addrspace(3) @tg, i64 0, i64 2)
+%dev_cnt = load i32, ptr addrspace(1) %dev_atom
+%cnt = add i32 %tg_cnt, %dev_cnt
+%r3 = add i32 %c1, %cnt'''
+        source = air.kernel(body, [], ['i32'] * 4, declarations, extra=[
+            ('ptr addrspace(1) %dev', '!"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read_write"'),
+            ('ptr addrspace(3) %dyn_tg', '!"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"'),
+        ])
+        nir, header = lab.compile(air.assemble(source), lab.COMPUTE)
+        dev = lab.Buffer(air.pack('i32', [30, 40, 0]))
+        out = [lab.Buffer(bytes(20)) for _ in range(4)]
+        buffers = {0: out[0].address, 1: out[1].address, 2: out[2].address, 3: out[3].address, 4: dev.address}
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), buffers, threadgroup={0: 16}), (1, 1, 1), (5, 1, 1))
+        self.assertEqual([1 | 8, 2 | 8, 2 | 8, 4 | 8, 0 | 8], air.unpack('i32', out[0].bytes()))
+        self.assertEqual([35, 305, 3005, 75, -1], air.unpack('i32', out[1].bytes()))
+        self.assertEqual([10, 100, 1000, 30, -1], air.unpack('i32', out[2].bytes()))
+        # c1 = [25, 205, 2005, 45, 0], cnt = 3 (tg) + 2 (dev) = 5
+        self.assertEqual([30, 210, 2010, 50, 5], air.unpack('i32', out[3].bytes()))
+        self.assertEqual([30, 45, 2], air.unpack('i32', dev.bytes()))
+
+    def test_generic_aliasing_split_words_and_memmove(self):
+        """Writing through a merged generic pointer must be visible to direct reads of local/threadgroup variables, survive two-word round-trips, and handle overlapping memmove."""
+        declarations = '''@tg = internal addrspace(3) global i32 undef, align 4
+declare void @air.wg.barrier(i32, i32)
+declare void @llvm.memmove.p8.p0.i64(ptr addrspace(8), ptr, i64, i1)
+define internal void @bump(ptr addrspace(8) %p) noinline {
+%v = load i32, ptr addrspace(8) %p
+%n = add i32 %v, 4
+store i32 %n, ptr addrspace(8) %p
+ret void
+}
+'''
+        body = '''%local = alloca i32, align 4
+store i32 1, ptr %local
+%is0 = icmp eq i32 %i, 0
+br i1 %is0, label %init, label %sync
+init:
+store i32 10, ptr addrspace(3) @tg
+br label %sync
+sync:
+call void @air.wg.barrier(i32 2, i32 1)
+%g_loc = addrspacecast ptr %local to ptr addrspace(8)
+%g_dev = addrspacecast ptr addrspace(1) %dev to ptr addrspace(8)
+%p = select i1 %is0, ptr addrspace(8) %g_loc, ptr addrspace(8) %g_dev
+call void @bump(ptr addrspace(8) %p)
+; Direct read of %local by its own name after generic write (must be 5 for tid 0, 1 for tid 1).
+%r0 = load i32, ptr %local
+
+; Generic write to static @tg followed by direct read of @tg.
+%p_tg = select i1 %is0, ptr addrspace(8) addrspacecast (ptr addrspace(3) @tg to ptr addrspace(8)), ptr addrspace(8) %g_dev
+call void @bump(ptr addrspace(8) %p_tg)
+call void @air.wg.barrier(i32 2, i32 1)
+%r1 = load i32, ptr addrspace(3) @tg
+
+; Split generic pointer into two i32 words in device memory, reload, and dereference via inttoptr.
+%bits = ptrtoint ptr addrspace(8) %g_loc to i64
+%lo = trunc i64 %bits to i32
+%hi64 = lshr i64 %bits, 32
+%hi = trunc i64 %hi64 to i32
+%w0 = getelementptr i32, ptr addrspace(1) %words, i64 0
+%w1 = getelementptr i32, ptr addrspace(1) %words, i64 1
+br i1 %is0, label %save, label %after_save
+save:
+store i32 %lo, ptr addrspace(1) %w0
+store i32 %hi, ptr addrspace(1) %w1
+%rlo = load i32, ptr addrspace(1) %w0
+%rhi = load i32, ptr addrspace(1) %w1
+%rlo64 = zext i32 %rlo to i64
+%rhi64 = zext i32 %rhi to i64
+%rhi_sh = shl i64 %rhi64, 32
+%rebuilt = or i64 %rlo64, %rhi_sh
+%rp = inttoptr i64 %rebuilt to ptr addrspace(8)
+%rval = load i32, ptr addrspace(8) %rp
+br label %after_save
+after_save:
+%r2 = phi i32 [ %rval, %save ], [ 0, %sync ]
+
+; Overlapping memmove from concrete private pointer into a merged generic pointer in the same array.
+%arr = alloca [4 x i32], align 4
+%a0 = getelementptr [4 x i32], ptr %arr, i64 0, i64 0
+%a1 = getelementptr [4 x i32], ptr %arr, i64 0, i64 1
+%a2 = getelementptr [4 x i32], ptr %arr, i64 0, i64 2
+%a3 = getelementptr [4 x i32], ptr %arr, i64 0, i64 3
+store i32 11, ptr %a0
+store i32 22, ptr %a1
+store i32 33, ptr %a2
+store i32 44, ptr %a3
+%ga1 = addrspacecast ptr %a1 to ptr addrspace(8)
+%dst = select i1 %is0, ptr addrspace(8) %ga1, ptr addrspace(8) %g_dev
+call void @llvm.memmove.p8.p0.i64(ptr addrspace(8) align 4 %dst, ptr align 4 %a0, i64 12, i1 false)
+%m1 = load i32, ptr %a1
+%m2 = load i32, ptr %a2
+%m3 = load i32, ptr %a3
+%s1 = add i32 %m1, %m2
+%r3 = add i32 %s1, %m3'''
+        source = air.kernel(body, [], ['i32'] * 4, declarations, extra=[
+            ('ptr addrspace(1) %dev', '!"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read_write"'),
+            ('ptr addrspace(1) %words', '!"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write"'),
+        ])
+        nir, header = lab.compile(air.assemble(source), lab.COMPUTE)
+        dev = lab.Buffer(air.pack('i32', [100, 200, 300, 400]))
+        words = lab.Buffer(bytes(16))
+        out = [lab.Buffer(bytes(8)) for _ in range(4)]
+        buffers = {0: out[0].address, 1: out[1].address, 2: out[2].address, 3: out[3].address, 4: dev.address, 5: words.address}
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), buffers), (1, 1, 1), (2, 1, 1))
+        self.assertEqual([5, 1], air.unpack('i32', out[0].bytes()))
+        self.assertEqual([14, 14], air.unpack('i32', out[1].bytes()))
+        self.assertEqual([5, 0], air.unpack('i32', out[2].bytes()))
+        # tid 0 shifted [11, 22, 33] up by 1 into a1..a3 -> 11 + 22 + 33 = 66; tid 1 untouched -> 22 + 33 + 44 = 99
+        self.assertEqual([66, 99], air.unpack('i32', out[3].bytes()))
+
     def test_to_variable_arguments(self):
         """They lie in memory as in a structure. @sum adds the 32-bit words at offsets that depend on how many there are."""
         declarations = """declare void @llvm.va_start.p0(ptr)

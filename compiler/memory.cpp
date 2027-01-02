@@ -33,6 +33,7 @@ bool sameBits(const glsl_type *a, const glsl_type *b) {
 }
 
 constexpr auto shaderMemory = nir_variable_mode(nir_var_function_temp | nir_var_shader_temp), named = nir_variable_mode(shaderMemory | nir_var_uniform);
+constexpr bool onlyModes(nir_variable_mode m, nir_variable_mode allowed) { return m && !(m & ~allowed); }
 
 }  // namespace
 
@@ -106,13 +107,79 @@ bool Translator::inShader(const llvm::Value *p) {
     return found;
 }
 
-// The address of a constant table among those of buffers, marked by the top bit.
-constexpr uint64_t inTable = 1ull << 63;
-
 nir_def *Translator::amongBuffers(nir_def *pointer) {
     if (pointer->bit_size == 64 || nir_def_is_const(pointer)) return nir_u2u64(&b, pointer);
     tablesAmongBuffers = true;
     return nir_bcsel(&b, nir_ieq_imm(&b, pointer, 0), nir_imm_int64(&b, 0), nir_ior_imm(&b, nir_u2u64(&b, pointer), inTable));
+}
+
+Value Translator::castAddressSpace(const llvm::Value *operand, llvm::Type *to) {
+    const unsigned srcSpace = operand->getType()->getPointerAddressSpace(), dstSpace = to->getPointerAddressSpace();
+    if (srcSpace == dstSpace || (srcSpace != Generic && dstSpace != Generic)) return get(operand);
+    nir_def *src = def(operand);
+    if (dstSpace == Generic) {
+        if (isa<llvm::ConstantPointerNull>(operand)) return {nir_imm_int64(&b, 0)};
+        if (srcSpace == Private) {
+            if (tableOf(src) || asDeref(src)) return {src};
+            if (nir_def_is_const(src)) return {nir_u2u64(&b, src)};
+            genericTags |= TagPrivate;
+            return {nir_bcsel(&b, nir_ieq_imm(&b, src, 0), nir_imm_int64(&b, 0), nir_ior_imm(&b, nir_u2u64(&b, src), ofPrivate))};
+        }
+        if (srcSpace == Threadgroup) {
+            if (auto *d = asDeref(src); d && d->modes == nir_var_mem_shared) return {src};
+            if (src->bit_size == 32) {
+                genericTags |= TagThreadgroup;
+                return {nir_ior_imm(&b, nir_u2u64(&b, src), ofThreadgroup)};
+            }
+            genericTags |= TagTileThreadgroup;
+            return {nir_bcsel(&b, nir_ieq_imm(&b, src, 0), nir_imm_int64(&b, 0), nir_ior_imm(&b, src, ofTileThreadgroup))};
+        }
+        if (srcSpace == Constant) return {amongBuffers(src)};
+        return {src};
+    }
+    auto *d = asDeref(src);
+    if (dstSpace == Private) {
+        if (d && onlyModes(d->modes, shaderMemory)) return {src};
+        if (d && !(d->modes & nir_var_mem_global)) return {nir_imm_int(&b, 0)};
+        return {nir_u2u32(&b, src)};
+    }
+    if (dstSpace == Threadgroup) {
+        if (!computes(entry.stage) && !inPass()) return {nir_imm_intN_t(&b, 0, pointerBits(to))};
+        if (d && d->modes == nir_var_mem_shared) return {src};
+        if (d && !(d->modes & nir_var_mem_global)) return {nir_imm_intN_t(&b, 0, pointerBits(to))};
+        if (pointerBits(to) == 32) return {nir_u2u32(&b, src)};
+        nir_def *u = nir_u2u64(&b, src);
+        return {nir_bcsel(&b, nir_ieq_imm(&b, nir_ushr_imm(&b, u, 61), 7), nir_iand_imm(&b, u, ~genericTagMask), u)};
+    }
+    if (dstSpace == Device) {
+        if (d && d->modes == nir_var_mem_global) return {src};
+        if (d && !(d->modes & nir_var_mem_global)) return {nir_imm_int64(&b, 0)};
+        return {nir_iand_imm(&b, nir_u2u64(&b, src), ~genericTagMask)};
+    }
+    if (dstSpace == Constant) {
+        if (d && d->modes == nir_var_mem_constant) return {src};
+        return {nir_u2uN(&b, src, pointerBits(to))};
+    }
+    return {src};
+}
+
+nir_def *Translator::isAddressSpace(const llvm::Value *pointer, AddressSpace space) {
+    if (isa<llvm::ConstantPointerNull>(pointer)) return nir_imm_false(&b);
+    if (space == Threadgroup && !computes(entry.stage) && !inPass()) return nir_imm_false(&b);
+    nir_def *val = def(pointer);
+    if (auto *d = asDeref(val)) {
+        if (onlyModes(d->modes, shaderMemory)) {
+            if (space != Private) return nir_imm_false(&b);
+            return nir_deref_instr_get_variable(d) ? nir_imm_true(&b) : nir_ine_imm(&b, val, 0);
+        }
+        if (d->modes == nir_var_mem_shared) return nir_imm_bool(&b, space == Threadgroup);
+        if (d->modes == nir_var_mem_constant) return nir_imm_false(&b);
+    }
+    nir_def *p = kept(val, pointer->getType());
+    nir_def *tag = nir_ushr_imm(&b, p, 62);
+    if (space == Private) return nir_ieq_imm(&b, tag, 1);
+    if (space == Threadgroup) return nir_ieq_imm(&b, tag, 3);
+    return nir_iand(&b, nir_ine_imm(&b, p, 0), nir_ieq_imm(&b, tag, 0));
 }
 
 nir_variable_mode Translator::mode(const llvm::Value *p) {
@@ -121,7 +188,8 @@ nir_variable_mode Translator::mode(const llvm::Value *p) {
     case Private: case RayData: return nir_var_function_temp;
     case Threadgroup: case Imageblock: return def(p)->bit_size == 32 ? nir_var_mem_shared : nir_var_mem_global;
     case Constant: return def(p)->bit_size == 32 ? nir_var_mem_constant : nir_var_mem_global;
-    case Device: case ObjectData: case Resources: return nir_var_mem_global;
+    case Device: case ObjectData: return nir_var_mem_global;
+    case Generic: return nir_var_mem_generic;
     }
     throw Refusal("Memory in address space " + std::to_string(p->getType()->getPointerAddressSpace()) + " is not supported");
 }
@@ -131,12 +199,12 @@ nir_deref_instr *Translator::deref(const llvm::Value *p, llvm::Type *pointee, un
     nir_def *address = def(p);
     const unsigned stride = layout.getTypeAllocSize(pointee);
     const auto modes = mode(p);
-    if (align && !(modes & named)) return nir_build_deref_cast_with_alignment(&b, address, modes, g, stride, align, 0);
+    if (align && !onlyModes(modes, named)) return nir_build_deref_cast_with_alignment(&b, address, modes, g, stride, align, 0);
     auto *d = asDeref(address);
     // The first member of an aggregate has its address, and floats may be written as integers (Metal's service does for bfloat): naming the
     // member keeps private variables out of memory.
     for (auto *inner = d; inner; ) {
-        if (inner->type == g || ((inner->modes & shaderMemory) && sameBits(inner->type, g))) return inner;
+        if (inner->type == g || (onlyModes(inner->modes, shaderMemory) && sameBits(inner->type, g))) return inner;
         if (glsl_type_is_struct(inner->type) && glsl_get_length(inner->type)) inner = nir_build_deref_struct(&b, inner, 0);
         else if (glsl_type_is_array(inner->type) || (glsl_type_is_vector(inner->type) && glsl_get_scalar_type(inner->type) == g))
             inner = nir_build_deref_array_imm(&b, inner, 0);
@@ -168,7 +236,7 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
     if (gep.hasAllZeroIndices()) return def(base);
     // A buffer may be bound at an offset, and reach back from it. The offsets of a dereference are added up in 32 bits and without a sign,
     // so an index that may be negative moves the pointer itself.
-    auto movesPointer = [&](const llvm::Value *index) { return mode(base) == nir_var_mem_global && !llvm::isKnownNonNegative(index, layout); };
+    auto movesPointer = [&](const llvm::Value *index) { return (mode(base) & nir_var_mem_global) && !llvm::isKnownNonNegative(index, layout); };
     nir_def *start = def(base);
     for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it)
         if (!it.isStruct() && movesPointer(it.getOperand())) start = nir_iadd(&b, start, bytes(it.getOperand(), it.getSequentialElementStride(layout)));
@@ -191,7 +259,7 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
     for (auto end = llvm::gep_type_end(gep); it != end; ++it) {
         auto *k = dyn_cast<llvm::ConstantInt>(it.getOperand());
         const bool vector = glsl_type_is_vector(d->type), counted = vector || glsl_type_is_array(d->type);
-        const bool element = vector && (d->modes & shaderMemory) && (d->deref_type == nir_deref_type_array || d->deref_type == nir_deref_type_ptr_as_array);
+        const bool element = vector && onlyModes(d->modes, shaderMemory) && (d->deref_type == nir_deref_type_array || d->deref_type == nir_deref_type_ptr_as_array);
         if (it.isStruct()) d = nir_build_deref_struct(&b, d, k->getZExtValue());
         else if (element && llvm::computeKnownBits(it.getOperand(), layout).getMaxValue().uge(glsl_get_vector_elements(d->type))) {
             // MLX counts the lanes of an array of vectors through.
@@ -205,7 +273,7 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
         else if (it.isVector() && !vector) {           // a matrix
             nir_def *lane = index(it.getOperand());
             d = nir_build_deref_array(&b, nir_build_deref_array(&b, d, nir_ushr_imm(&b, lane, 1)), nir_iand_imm(&b, lane, 1));
-        } else if (k ? counted && k->getZExtValue() >= (vector ? glsl_get_vector_elements(d->type) : glsl_get_length(d->type)) : vector && !(d->modes & named)) {
+        } else if (k ? counted && k->getZExtValue() >= (vector ? glsl_get_vector_elements(d->type) : glsl_get_length(d->type)) : vector && !onlyModes(d->modes, named)) {
             // Past the end, which NIR does not follow: only an address. OpenGL names each float of a block as an element of its first vector.
             auto *g = glsl_get_array_element(d->type);
             d = nir_build_deref_ptr_as_array(&b, nir_build_deref_cast(&b, &d->def, d->modes, g, it.getSequentialElementStride(layout)), index(it.getOperand()));
@@ -363,14 +431,14 @@ void Translator::copy(const llvm::Value *to, const llvm::Value *from, const llvm
     }
     if (mode(from) == nir_var_mem_constant) tablesAmongBuffers |= addressesInTables;
     const auto reads = gl_access_qualifier(access(from, bytes));
-    overlapping &= to->getType() == from->getType();   // else in different memory
+    overlapping &= to->getType() == from->getType() || to->getType()->getPointerAddressSpace() == Generic || from->getType()->getPointerAddressSpace() == Generic;
     auto *pieces = piecesOf(module.getContext(), bytes, std::min(toAlign, fromAlign));
     // Mesa finds the variables' own types behind a copy, which keeps private ones out of memory.
     if (!overlapping && bytes <= mostBytes) {
         auto *byte = llvm::Type::getInt8Ty(module.getContext());
         auto side = [&](const llvm::Value *p, unsigned align) {
             auto *d = asDeref(def(p));
-            return d && (d->modes & named) ? d : deref(p, byte, align);
+            return d && onlyModes(d->modes, named) ? d : deref(p, byte, align);
         };
         nir_memcpy_deref_with_access(&b, side(to, toAlign), side(from, fromAlign), nir_imm_int(&b, bytes), gl_access_qualifier(0), reads);
         return;
@@ -378,7 +446,7 @@ void Translator::copy(const llvm::Value *to, const llvm::Value *from, const llvm
     auto *target = deref(to, pieces, toAlign), *source = deref(from, pieces, fromAlign);
     nir_def *count = known ? nir_imm_int(&b, pieces->getNumElements()) : nir_u2u32(&b, def(size));
     // From the end where the target lies above the source, so that nothing is written before it is read.
-    nir_def *fromEnd = overlapping ? nir_ult(&b, &source->def, &target->def) : nir_imm_false(&b);
+    nir_def *fromEnd = overlapping ? nir_ult(&b, nir_u2u64(&b, kept(def(from), from->getType())), nir_u2u64(&b, kept(def(to), to->getType()))) : nir_imm_false(&b);
     repeat(count, [&](nir_def *n) {
         n = nir_bcsel(&b, fromEnd, nir_isub(&b, nir_iadd_imm(&b, count, -1), n), n);
         nir_store_deref(&b, element(&b, target, n), nir_load_deref_with_access(&b, element(&b, source, n), reads), ~0);
@@ -428,7 +496,7 @@ void Translator::fill(const llvm::Value *to, nir_def *byte, const llvm::Value *s
     const auto each = nir_get_scalar(byte, 0);
     const bool clears = nir_scalar_is_const(each) && !nir_scalar_as_uint(each);
     auto *d = asDeref(def(to));
-    if (clears && bytes <= mostBytes && d && (d->modes & shaderMemory) && clearMembers(&b, d, bytes)) return;
+    if (clears && bytes <= mostBytes && d && onlyModes(d->modes, shaderMemory) && clearMembers(&b, d, bytes)) return;
     auto *pieces = piecesOf(module.getContext(), bytes, align);
     auto *cells = deref(to, pieces, align);
     auto *g = glsl_get_array_element(cells->type);
@@ -454,8 +522,9 @@ nir_def *Translator::unlessHelper(unsigned bits, llvm::function_ref<nir_def *()>
 
 nir_deref_instr *Translator::atomicCell(const llvm::Value *p, llvm::Type *t) {
     const auto memory = mode(p);
-    if (memory != nir_var_mem_global && memory != nir_var_mem_shared) throw Refusal("An atomic operation on memory that no other thread sees is not supported");
-    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(t->isIntegerTy(64) && memory == nir_var_mem_global))
+    if (memory != nir_var_mem_global && memory != nir_var_mem_shared && memory != nir_var_mem_generic)
+        throw Refusal("An atomic operation on memory that no other thread sees is not supported");
+    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(t->isIntegerTy(64) && (memory & nir_var_mem_global)))
         throw Refusal("The GPU has no atomic operation on " + std::to_string(t->getScalarSizeInBits()) + " bits of " + (memory == nir_var_mem_shared ? "threadgroup" : "device") + " memory");
     return deref(p, t);
 }
@@ -625,7 +694,97 @@ bool readBufferOrTable(nir_builder *b, nir_intrinsic_instr *load, void *) {
     return true;
 }
 
+nir_def *emitTaggedOp(nir_builder *b, nir_intrinsic_instr *op, nir_deref_instr *target) {
+    const auto access = nir_intrinsic_access(op);
+    switch (op->intrinsic) {
+    case nir_intrinsic_load_deref: return nir_load_deref_with_access(b, target, access);
+    case nir_intrinsic_store_deref:
+        nir_store_deref_with_access(b, target, op->src[1].ssa, nir_intrinsic_write_mask(op), access);
+        return nullptr;
+    case nir_intrinsic_deref_atomic:
+        return nir_deref_atomic(b, op->def.bit_size, &target->def, op->src[1].ssa, .access = access, .atomic_op = nir_intrinsic_atomic_op(op));
+    case nir_intrinsic_deref_atomic_swap:
+        return nir_deref_atomic_swap(b, op->def.bit_size, &target->def, op->src[1].ssa, op->src[2].ssa, .access = access, .atomic_op = nir_intrinsic_atomic_op(op));
+    default: llvm_unreachable("unexpected intrinsic");
+    }
+}
+
 }  // namespace
+
+void Translator::lowerGenericMemory() {
+    const unsigned allowed = genericTags | (tablesAmongBuffers ? TagTable : 0);
+    std::vector<std::pair<nir_intrinsic_instr *, unsigned>> work;
+    std::vector<nir_deref_instr *> genericDerefs;
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
+        if (instr->type == nir_instr_type_deref) {
+            auto *d = nir_instr_as_deref(instr);
+            if (d->modes == nir_var_mem_generic) genericDerefs.push_back(d);
+            continue;
+        }
+        if (!allowed || instr->type != nir_instr_type_intrinsic) continue;
+        auto *op = nir_instr_as_intrinsic(instr);
+        if (op->intrinsic != nir_intrinsic_load_deref && op->intrinsic != nir_intrinsic_store_deref &&
+            op->intrinsic != nir_intrinsic_deref_atomic && op->intrinsic != nir_intrinsic_deref_atomic_swap)
+            continue;
+        auto *place = nir_src_as_deref(op->src[0]);
+        if (place->modes != nir_var_mem_generic) continue;
+        unsigned mask = allowed;
+        if (op->intrinsic == nir_intrinsic_store_deref) mask &= ~TagTable;
+        else if (op->intrinsic != nir_intrinsic_load_deref) {
+            mask &= TagThreadgroup | TagTileThreadgroup;
+            if (op->def.bit_size == 64) mask &= ~TagThreadgroup;
+        }
+        if (mask) work.emplace_back(op, mask);
+    }
+    if (!work.empty()) {
+        nir_builder build = nir_builder_create(impl);
+        for (auto &[op, tags] : work) {
+            auto *place = nir_src_as_deref(op->src[0]);
+            uint32_t unit = 0, offset = 0;
+            nir_get_explicit_deref_align(place, true, &unit, &offset);
+            build.cursor = nir_before_instr(&op->instr);
+            nir_def *addr = &place->def;
+            nir_def *tag3 = tags == TagTable ? nullptr : nir_ushr_imm(&build, addr, 61);
+            const bool hasResult = op->intrinsic != nir_intrinsic_store_deref;
+            auto branch = [&](nir_def *cond, nir_deref_instr *target, auto &&rest) -> nir_def * {
+                nir_push_if(&build, cond);
+                nir_def *hit = emitTaggedOp(&build, op, target);
+                nir_push_else(&build, nullptr);
+                nir_def *miss = rest();
+                nir_pop_if(&build, nullptr);
+                return hasResult ? nir_if_phi(&build, hit, miss) : nullptr;
+            };
+            auto cast32 = [&](nir_variable_mode mode) { return nir_build_deref_cast_with_alignment(&build, nir_u2u32(&build, addr), mode, place->type, 0, unit, offset); };
+            auto stepGlobal = [&] { return emitTaggedOp(&build, op, place); };
+            auto stepTile = [&] {
+                if (tags & TagTileThreadgroup)
+                    return branch(nir_ieq_imm(&build, tag3, 7),
+                                  nir_build_deref_cast_with_alignment(&build, nir_iand_imm(&build, addr, ~genericTagMask), nir_var_mem_global, place->type, 0, unit, offset), stepGlobal);
+                return stepGlobal();
+            };
+            auto stepShared = [&] {
+                if (tags & TagThreadgroup) return branch(nir_ieq_imm(&build, tag3, 6), cast32(nir_var_mem_shared), stepTile);
+                return stepTile();
+            };
+            auto stepTable = [&] {
+                if (tags & TagTable) return branch(tags == TagTable ? nir_ilt_imm(&build, addr, 0) : nir_ieq_imm(&build, tag3, 4), cast32(nir_var_mem_constant), stepShared);
+                return stepShared();
+            };
+            nir_def *done = (tags & TagPrivate) ? branch(nir_ieq_imm(&build, tag3, 2), cast32(nir_var_shader_temp), stepTable) : stepTable();
+            if (hasResult) nir_def_replace(&op->def, done);
+            else nir_instr_remove(&op->instr);
+        }
+    }
+    for (auto *d : genericDerefs) d->modes = nir_var_mem_global;
+    if (!work.empty() || !genericDerefs.empty()) {
+        nir_progress(true, impl, nir_metadata_none);
+        nir_rematerialize_derefs_in_use_blocks_impl(impl);
+    }
+    if (tablesAmongBuffers) {
+        NIR_PASS(_, shader, nir_shader_intrinsics_pass, readBufferOrTable, nir_metadata_none, nullptr);
+        nir_rematerialize_derefs_in_use_blocks_impl(impl);
+    }
+}
 
 bool Translator::readTable(nir_builder *b, nir_intrinsic_instr *load) {
     if (load->intrinsic != nir_intrinsic_load_deref) return false;
@@ -664,10 +823,7 @@ void Translator::lowerMemory() {
         NIR_PASS(_, shader, nir_shader_intrinsics_pass, [](nir_builder *b, nir_intrinsic_instr *i, void *self) { return static_cast<Translator *>(self)->readTable(b, i); },
                  nir_metadata_control_flow, this);
     NIR_PASS(_, shader, nir_lower_memcpy);
-    if (tablesAmongBuffers) {
-        NIR_PASS(_, shader, nir_shader_intrinsics_pass, readBufferOrTable, nir_metadata_none, nullptr);
-        nir_rematerialize_derefs_in_use_blocks_impl(impl);
-    }
+    lowerGenericMemory();
     NIR_PASS(_, shader, nir_remove_dead_variables, shaderMemory, nullptr);
     separateAddressed(shader, impl);
 

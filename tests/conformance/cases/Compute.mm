@@ -1092,3 +1092,58 @@ kernel void run(texture2d<uint, access::read_write> t2 [[texture(0)]],
         require(gca[0] == 2, @"tca slice %lu got %u want 2", s, gca[0]);
     }
 }
+
+CASE("compute.generic-address-space") {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);
+    NSError *error;
+    id<MTLLibrary> made = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+static __attribute__((noinline)) float add_pair(float *p, float delta) {
+    p[1] += delta;
+    return p[0] + p[1];
+}
+static __attribute__((noinline)) uint classify(const float *p) {
+    return (uint(is_thread_addrspace(p)) << 0) | (uint(is_threadgroup_addrspace(p)) << 1) | (uint(is_device_addrspace(p)) << 2);
+}
+kernel void run(device float *dev [[buffer(0)]], device float *sums [[buffer(1)]], device uint *kinds [[buffer(2)]],
+                threadgroup float *dynTg [[threadgroup(0)]], uint tid [[thread_position_in_grid]]) {
+    float local[2] = { float(tid) + 1.0f, float(tid) + 2.0f };
+    threadgroup float staticTg[2];
+    if (tid == 0) {
+        staticTg[0] = 10.0f; staticTg[1] = 20.0f;
+        dynTg[0] = 100.0f; dynTg[1] = 200.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float *p = nullptr;
+    if (tid == 0) p = local;
+    else if (tid == 1) p = staticTg;
+    else if (tid == 2) p = dynTg;
+    else if (tid == 3) p = dev;
+    kinds[tid] = classify(p);
+    sums[tid] = p ? add_pair(p, 5.0f) : -1.0f;
+    if (tid == 0) sums[tid] = local[0] + local[1];
+}
+)metal" options:options error:&error];
+    if (!made) refused(@"no Metal 4.1: %@", error.localizedDescription);
+    id<MTLComputePipelineState> state = kernel(made);
+    id<MTLBuffer> dev = buffer(std::vector<float>{30.0f, 40.0f}), sums = buffer(20), kinds = buffer(20);
+    compute(^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setComputePipelineState:state];
+        [encoder setBuffer:dev offset:0 atIndex:0];
+        [encoder setBuffer:sums offset:0 atIndex:1];
+        [encoder setBuffer:kinds offset:0 atIndex:2];
+        [encoder setThreadgroupMemoryLength:16 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(5, 1, 1)];
+    });
+    const float expectedSums[] = {8.0f, 35.0f, 305.0f, 75.0f, -1.0f};
+    const uint32_t expectedKinds[] = {1u, 2u, 2u, 4u, 0u};
+    const float *gotSums = contents<float>(sums), *gotDev = contents<float>(dev);
+    const uint32_t *gotKinds = contents<uint32_t>(kinds);
+    for (int i = 0; i < 5; i++) {
+        expect(gotKinds[i] == expectedKinds[i], @"tid %d kind %u != %u", i, gotKinds[i], expectedKinds[i]);
+        expect(gotSums[i] == expectedSums[i], @"tid %d sum %g != %g", i, gotSums[i], expectedSums[i]);
+    }
+    expect(gotDev[1] == 45.0f, @"device write through generic pointer gave %g", gotDev[1]);
+}

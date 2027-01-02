@@ -183,9 +183,11 @@ Value Translator::constant(const llvm::Constant *c) {
     }
     if (auto *expression = dyn_cast<llvm::ConstantExpr>(c)) {
         if (auto *gep = dyn_cast<llvm::GEPOperator>(expression)) return {address(*gep)};
+        if (expression->getOpcode() == llvm::Instruction::AddrSpaceCast) return castAddressSpace(expression->getOperand(0), t);
         if (expression->getOpcode() == llvm::Instruction::BitCast && t->isPointerTy()) return get(expression->getOperand(0));
-        if (expression->getOpcode() == llvm::Instruction::IntToPtr || expression->getOpcode() == llvm::Instruction::PtrToInt)
-            return {nir_u2uN(&b, def(expression->getOperand(0)), t->isPointerTy() ? pointerBits(t) : glsl_get_bit_size(type(t)))};
+        if (expression->getOpcode() == llvm::Instruction::IntToPtr) return {nir_u2uN(&b, def(expression->getOperand(0)), pointerBits(t))};
+        if (expression->getOpcode() == llvm::Instruction::PtrToInt)
+            return {nir_u2uN(&b, kept(def(expression->getOperand(0)), expression->getOperand(0)->getType()), glsl_get_bit_size(type(t)))};
         throw Refusal(std::string("The constant expression ") + expression->getOpcodeName() + " is not supported");
     }
     if (isa<llvm::UndefValue>(c)) return filled(t, false);
@@ -511,8 +513,10 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::SIToFP: return {fit(convertNumber(&b, x(0), 's', 'f', isBfloat(t) ? 32 : bits), t)};
     case I::FPToUI: return {convertNumber(&b, fp(0), 'f', 'u', bits)};
     case I::FPToSI: return {convertNumber(&b, fp(0), 'f', 's', bits)};
-    case I::PtrToInt: case I::IntToPtr: return {nir_u2uN(&b, x(0), t->isPointerTy() ? pointerBits(t) : bits)};
-    case I::Freeze: case I::AddrSpaceCast: return get(i.getOperand(0));
+    case I::PtrToInt: return {nir_u2uN(&b, kept(x(0), i.getOperand(0)->getType()), bits)};
+    case I::IntToPtr: return {nir_u2uN(&b, x(0), pointerBits(t))};
+    case I::Freeze: return get(i.getOperand(0));
+    case I::AddrSpaceCast: return castAddressSpace(i.getOperand(0), t);
     case I::BitCast: {
         nir_def *all = x(0);
         if (t->isPointerTy() || all->bit_size == bits) return {all};
@@ -581,7 +585,8 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::GetElementPtr: return {address(cast<llvm::GEPOperator>(i))};
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
-        if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
+        if (slotTables && l.getPointerAddressSpace() == Generic && t->isPointerTy() && pointerBits(t) == 64 && x(0)->bit_size == 64)
+            return {readResource(x(0), l)};
         auto *cell = deref(l.getPointerOperand(), t, l.getAlign().value());
         const unsigned how = access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | accessBy(l);
         return ordered(l.getOrdering(), cell->modes, [&] { return load(cell, t, how); });

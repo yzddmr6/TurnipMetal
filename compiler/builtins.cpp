@@ -477,7 +477,7 @@ Value atomic(const Call &c) {
         {"xchg", Change::Xchg}, {"add", Change::FAdd}, {"sub", Change::FSub}, {"min", Change::FMin}, {"max", Change::FMax}};
     auto [memory, rest] = c.name.drop_front(strlen("atomic.")).split('.');
     auto operation = rest.rsplit('.').first;
-    if (memory != "global" && memory != "local") c.refuse();
+    if (memory != "global" && memory != "local" && memory != "generic") c.refuse();
     auto *t = operation == "store" ? c.operand(1)->getType() : c.call.getType()->isVoidTy() ? c.operand(1)->getType() : c.call.getType();
     const bool exchange = operation == "cmpxchg.weak";
     const bool relaxed = c.constant(c.count() - 3) == 0 && (!exchange || c.constant(c.count() - 4) == 0);
@@ -810,6 +810,9 @@ const std::unordered_map<std::string_view, Emit> &table() {
 
         // memory
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
+        {"is_device_pointer", [](const Call &c) -> Value { return {c.t.isAddressSpace(c.operand(0), Device)}; }},
+        {"is_threadgroup_pointer", [](const Call &c) -> Value { return {c.t.isAddressSpace(c.operand(0), Threadgroup)}; }},
+        {"is_thread_pointer", [](const Call &c) -> Value { return {c.t.isAddressSpace(c.operand(0), Private)}; }},
         {"simdgroup_async_copy_2d", copyTile}, {"wait_simdgroup_events", waitForCopies}, {"get_null_simdgroup_event", zeroOf}, {"is_null_simdgroup_event", isZero},
         {"memcpy", copyMemory<false>}, {"memmove", copyMemory<true>}, {"memset", fillMemory},
         {"agx3.load.with.emask.global", maskedLoad}, {"agx3.store.with.emask.global", maskedStore}, {"agx2.device.load.cachectl", hintedLoad},

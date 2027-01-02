@@ -31,12 +31,12 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 7 | 21 | 3 | 3 | 1 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **101** | **9** | **20** | **12** | **2** | **3** |
 
 ### Apple 2
 
@@ -163,7 +163,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Acquire and release memory ordering atomics | 🔵 | 只有编译器测试，没有真机用例。 | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | 用到它的着色器不能编译。 | | |
 | Integer coordinate offsets for texture reads and atomics | 🔵 | 核对过带偏移的读取，没有核对原子操作。 | | |
-| Generic address space | ⬜ | 还没有写。 | | |
+| Generic address space | 🟡 | 非常量空线程组指针转为通用指针后会变为非空，因为线程组内存从偏移 0 开始。 | | `compute.generic-address-space` |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`、`msaa.depth-and-stencil-resolve` |
 | Quad-scoped reduction operations | ✅ | | | `compute.quad-permute-and-reduce` |

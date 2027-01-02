@@ -361,6 +361,10 @@ template <class T, class Layout> struct imageblock {
     template <class E> imageblock_slice<E, Layout> slice(const E &, ushort2) const;
 };
 
+template <class T> bool is_device_addrspace(const T *);
+template <class T> bool is_threadgroup_addrspace(const T *);
+template <class T> bool is_thread_addrspace(const T *);
+
 }  // namespace metal
 
 #include "metal_raytracing"

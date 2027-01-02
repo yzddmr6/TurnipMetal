@@ -101,6 +101,14 @@ bool useSets(nir_builder *b, nir_instr *instruction, void *data) {
         nir_def_replace(&op->def, nir_load_global(b, op->def.num_components, op->def.bit_size, address, .align_mul = op->def.bit_size / 8));
         return true;
     }
+    // gallivm emits unmasked scalar loads for uniform load_global even inside an untaken if/else branch, which faults on tagged
+    // generic/table pointers in 1-thread workgroups; redirect tagged addresses to safe zero memory in the software test runner only.
+    if ((op->intrinsic == nir_intrinsic_load_global || op->intrinsic == nir_intrinsic_load_global_constant) && !(nir_intrinsic_access(op) & ACCESS_CAN_SPECULATE)) {
+        static const uint64_t safeZero[16]{};
+        nir_def *addr = op->src[0].ssa;
+        nir_src_rewrite(&op->src[0], nir_bcsel(b, nir_ine_imm(b, nir_ushr_imm(b, addr, 61), 0), nir_imm_int64(b, uint64_t(safeZero)), addr));
+        return true;
+    }
     if (op->intrinsic == nir_intrinsic_image_deref_input_attachment_load) {            // for which the software driver takes the first layer
         nir_def *at = nir_f2u32(b, nir_load_frag_coord(b)), *zero = nir_imm_int(b, 0);
         nir_def *place = nir_vec4(b, nir_channel(b, at, 0), nir_channel(b, at, 1), nir_load_layer_id(b), zero);

@@ -142,7 +142,7 @@ apple7 = [
   { name = "2 x 1 and 1 x 2 block texture reads", status = "missing", en = "A shader that uses them does not compile.", zh = "用到它的着色器不能编译。" },
   { name = "Clamp to edge behavior for texture reads", status = "tested", cases = ["texture.read-to-the-edge"] },
   { name = "Integer coordinate offsets for texture reads and atomics", status = "untested", en = "Reads are checked with offsets, atomic operations are not.", zh = "核对过带偏移的读取，没有核对原子操作。" },
-  { name = "Generic address space", status = "missing", en = "Not written yet.", zh = "还没有写。" },
+  { name = "Generic address space", status = "partial", cases = ["compute.generic-address-space"], en = "A non-literal null threadgroup pointer converted to generic becomes non-null because threadgroup memory begins at offset 0.", zh = "非常量空线程组指针转为通用指针后会变为非空，因为线程组内存从偏移 0 开始。" },
 ]
 
 apple8 = [

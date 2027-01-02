@@ -39,7 +39,16 @@ inline bool isBfloat(const llvm::Type *t) { return t->getScalarType()->isBFloatT
 
 constexpr unsigned atomicAccess = ACCESS_COHERENT | ACCESS_ATOMIC;
 
-enum AddressSpace { Private = 0, Device = 1, Constant = 2, Threadgroup = 3, Imageblock = 4, RayData = 5, ObjectData = 6, Resources = 8 };
+enum AddressSpace { Private = 0, Device = 1, Constant = 2, Threadgroup = 3, Imageblock = 4, RayData = 5, ObjectData = 6, Resources = 8, Generic = 8 };
+
+// Tag bits in bits 63:61 of 64-bit generic (addrspace(8)) pointers (Adreno GPU VAs are 48-bit, null is 0):
+//   0b000 (0): device global VA / null / buffer resource array in the argument record
+//   0b010 (1 << 62): private (nir_var_shader_temp 32-bit offset)
+//   0b100 (1 << 63): constant table (inTable) or texture/sampler resource slot array (ofSlots, twice the record address)
+//   0b110 (3 << 62): threadgroup (nir_var_mem_shared 32-bit offset)
+//   0b111 (7 << 61): threadgroup in a render pass (tileMemory 48-bit GPU VA)
+constexpr uint64_t inTable = 1ull << 63, ofSlots = 1ull << 63, ofPrivate = 1ull << 62, ofThreadgroup = 3ull << 62,
+                   ofTileThreadgroup = 7ull << 61, genericTagMask = 7ull << 61;
 
 // An integer that is known, though the front end left it to functions without arguments.
 std::optional<uint64_t> constantOf(const llvm::Value *);
@@ -126,6 +135,7 @@ public:
     Value ordered(llvm::AtomicOrdering, nir_variable_mode, llvm::function_ref<Value()> access);     // the access to that memory, among all others
     // An atomic operation that is a loop around an exchange, which would keep a helper thread, whose exchanges do nothing, for ever.
     nir_def *unlessHelper(unsigned bits, llvm::function_ref<nir_def *()> loop);
+    nir_def *isAddressSpace(const llvm::Value *pointer, AddressSpace);
 
     // stage_io.cpp
     nir_def *heapSlot(const llvm::Value *resource) { return nir_unpack_64_2x32_split_x(&b, def(resource)); }
@@ -208,9 +218,11 @@ private:
     nir_def *bytes(const llvm::Value *index, uint64_t stride);
     bool inShader(const llvm::Value *pointer);         // whether it leads to the shader's own memory
     nir_def *amongBuffers(nir_def *pointer);
+    Value castAddressSpace(const llvm::Value *operand, llvm::Type *to);
     nir_variable_mode mode(const llvm::Value *pointer);
     nir_deref_instr *atomicCell(const llvm::Value *pointer, llvm::Type *);
     nir_constant *initializer(const llvm::Constant *);
+    void lowerGenericMemory();
     void lowerMemory();
     const glsl_type *sizedByFunction(const llvm::Value *bytes);            // tensor.cpp: only descriptions of tensors are
     bool readTable(nir_builder *, nir_intrinsic_instr *);
@@ -271,18 +283,20 @@ private:
     std::unordered_map<const nir_def *, uint64_t> readable;                // bytes from there on, whether or not the program gets to the load
     unsigned tableBytes = 16;                          // of the constant tables so far; none is at zero, the null pointer
     bool addressesInTables = false, tablesAmongBuffers = false;            // whether tables have addresses, and pointers may lead to either
+    enum GenericTag { TagPrivate = 1, TagTable = 2, TagThreadgroup = 4, TagTileThreadgroup = 8 };
+    unsigned genericTags = 0;                          // which non-device address spaces have been tagged into 64-bit generic pointers
     std::unordered_map<const llvm::Type *, const glsl_type *> types;
     std::unordered_map<const nir_def *, std::optional<unsigned>> textureArguments;    // with the index of a coded one
     struct Table { uint32_t offset; unsigned first; bool addresses; };
     std::unordered_map<const nir_variable *, Table> tables;               // resource arrays, which stay in the record: variables of nir_var_uniform
-    bool privateResources = false;                     // whether pointers to resources may lead to the function's own memory
+    bool slotTables = false;                           // whether any resource array holds 32-bit texture/sampler slots (ofSlots)
     bool hasImageblock = false;                        // whether an explicit imageblock input or output has been recorded
     const Table *tableOf(nir_deref_instr *);
     const Table *tableOf(nir_def *place) { return nir_def_instr(place)->type == nir_instr_type_deref ? tableOf(nir_def_as_deref(place)) : nullptr; }
     nir_def *tableEntry(nir_builder *, const Table &, nir_def *at);
     nir_def *tableAddress(nir_def *place);
     nir_def *kept(nir_def *pointer, llvm::Type *);     // a pointer as memory holds it
-    nir_def *readResource(nir_def *address);
+    nir_def *readResource(nir_def *address, const llvm::LoadInst &);
 
     // of object and mesh functions
     nir_def *threadgroup = nullptr;                    // its number

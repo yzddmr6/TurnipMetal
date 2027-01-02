@@ -95,15 +95,6 @@ nir_def *Translator::samplerSlot(const llvm::Value *sampler, bool integers) {
     return integers && constant != entry.samplers.end() ? constantSampler(unfiltered(constant->second)) : heapSlot(sampler);
 }
 
-// Whether the function points at arrays of resources that it made itself.
-static bool keepsPrivateResources(const llvm::Module &module) {
-    for (auto &function : module)
-        for (auto &i : llvm::instructions(function))
-            if (auto *cast = dyn_cast<llvm::AddrSpaceCastInst>(&i); cast && cast->getDestAddressSpace() == Resources && isa<llvm::AllocaInst>(cast->getPointerOperand()->stripInBoundsOffsets()))
-                return true;
-    return false;
-}
-
 // 0: none; 1..8: aliases colour attachments from (value - 1) on.
 uint8_t Translator::imageblockAlias(const Item &imageblock) const {
     uint8_t alias = 0;
@@ -130,7 +121,6 @@ void Translator::recordImageblockAlias(const Item &imageblock) {
 
 // Every index has to be known before the first argument is read, because each one's place depends on the others.
 void Translator::assignArguments() {
-    privateResources = keepsPrivateResources(module);
     if (isTile()) findDrawn();
     auto &a = stage.arguments;
     for (auto &input : entry.inputs) {
@@ -275,6 +265,7 @@ Value Translator::slots(const Input &input, llvm::Type *t, unsigned index) {
         if (onlyLoaded(input.argument)) {
             auto *variable = nir_variable_create(shader, nir_var_uniform, type, "resources");
             tables[variable] = table;
+            if (!table.addresses) slotTables = true;
             return {&nir_build_deref_var(&b, variable)->def};
         }
         auto *copy = nir_local_variable_create(impl, type, "resources");
@@ -306,11 +297,6 @@ const Translator::Table *Translator::tableOf(nir_deref_instr *place) {
     return it == tables.end() ? nullptr : &it->second;
 }
 
-// The address of a place in a resource array, for a function that keeps it in memory or picks one of several. The function moves on by
-// 64 bits for each element, as the record does for buffers. Slots are half as long, so theirs is twice the address, marked by its top bit.
-// The next bit marks a place in private memory.
-constexpr uint64_t ofSlots = 1ull << 63, ofPrivate = 1ull << 62;
-
 nir_def *Translator::tableAddress(nir_def *place) {
     auto *table = tableOf(place);
     nir_def *offset = nir_u2u64(&b, nir_build_deref_offset(&b, nir_def_as_deref(place), glsl_get_natural_size_align_bytes));
@@ -319,11 +305,25 @@ nir_def *Translator::tableAddress(nir_def *place) {
 }
 
 nir_def *Translator::kept(nir_def *pointer, llvm::Type *t) {
-    if (!t->isPointerTy() || t->getPointerAddressSpace() != Resources) return pointer;
+    if (!t->isPointerTy() || t->getPointerAddressSpace() != Generic) return pointer;
     if (tableOf(pointer)) return tableAddress(pointer);
-    if (pointer->bit_size == 64 || nir_def_is_const(pointer)) return pointer;
-    if (!privateResources) throw Refusal("A pointer to resources in this memory is not supported");
-    return nir_ior_imm(&b, nir_u2u64(&b, pointer), ofPrivate);
+    if (nir_def_instr(pointer)->type == nir_instr_type_deref) {
+        auto *d = nir_def_as_deref(pointer);
+        if (d->modes == nir_var_function_temp || d->modes == nir_var_shader_temp) {
+            genericTags |= TagPrivate;
+            return nir_ior_imm(&b, nir_u2u64(&b, pointer), ofPrivate);
+        }
+        if (d->modes == nir_var_mem_shared) {
+            genericTags |= TagThreadgroup;
+            return nir_ior_imm(&b, nir_u2u64(&b, pointer), ofThreadgroup);
+        }
+        if (d->modes == nir_var_mem_constant) return amongBuffers(pointer);
+        return pointer;
+    }
+    if (pointer->bit_size == 64) return pointer;
+    if (nir_def_is_const(pointer)) return nir_u2u64(&b, pointer);
+    genericTags |= TagPrivate;
+    return nir_bcsel(&b, nir_ieq_imm(&b, pointer, 0), nir_imm_int64(&b, 0), nir_ior_imm(&b, nir_u2u64(&b, pointer), ofPrivate));
 }
 
 // The element of 64 bits at that place. A slot takes half of that in the record.
@@ -331,17 +331,22 @@ nir_def *Translator::tableEntry(nir_builder *b, const Table &table, nir_def *at)
     return table.addresses ? nir_pack_64_2x32(b, loadRecord(b, entry.stage, table.offset, 2, at)) : textureID(b, loadRecord(b, entry.stage, table.offset, 1, nir_ushr_imm(b, at, 1)));
 }
 
-nir_def *Translator::readResource(nir_def *address) {
-    nir_def *slots = nir_ilt_imm(&b, address, 0), *at = nir_bcsel(&b, slots, nir_ushr_imm(&b, nir_iand_imm(&b, address, ~ofSlots), 1), address), *own = nullptr;
-    if (privateResources) {
-        own = nir_test_mask(&b, address, ofPrivate);
-        at = nir_bcsel(&b, own, recordAddress(&b, entry.stage), at);
-    }
-    nir_def *words = nir_load_global(&b, 2, 32, at, .access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER), .align_mul = 4);
-    nir_def *resource = nir_pack_64_2x32_split(&b, nir_channel(&b, words, 0), nir_bcsel(&b, slots, nir_imm_int(&b, 1), nir_channel(&b, words, 1)));
-    if (!own) return resource;
-    nir_def *place = nir_bcsel(&b, own, nir_u2u32(&b, address), nir_imm_int(&b, 0));
-    return nir_bcsel(&b, own, nir_load_deref(&b, nir_build_deref_cast(&b, place, nir_var_function_temp, glsl_uint64_t_type(), 8)), resource);
+nir_def *Translator::readResource(nir_def *address, const llvm::LoadInst &l) {
+    auto *result = nir_local_variable_create(impl, glsl_uint64_t_type(), "resource");
+    nir_block *slotBlock = block(), *otherBlock = block(), *after = block();
+    nir_goto_if(&b, slotBlock, nir_ieq_imm(&b, nir_ushr_imm(&b, address, 62), 2), otherBlock);
+    b.cursor = nir_after_block(slotBlock);
+    nir_def *at = nir_ushr_imm(&b, nir_iand_imm(&b, address, ~ofSlots), 1);
+    nir_def *word = nir_load_global(&b, 1, 32, at, .access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER), .align_mul = 4);
+    nir_store_var(&b, result, textureID(&b, word), 1);
+    nir_goto(&b, after);
+    b.cursor = nir_after_block(otherBlock);
+    auto *cell = deref(l.getPointerOperand(), l.getType(), l.getAlign().value());
+    const unsigned how = access(l.getPointerOperand(), layout.getTypeStoreSize(l.getType())) | (l.isVolatile() ? ACCESS_VOLATILE : 0) | (l.isAtomic() ? atomicAccess : 0);
+    nir_store_var(&b, result, load(cell, l.getType(), how).def, 1);
+    nir_goto(&b, after);
+    b.cursor = nir_after_block(after);
+    return nir_load_var(&b, result);
 }
 
 // The index of a texture that was read from an array at a constant place.

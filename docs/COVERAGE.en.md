@@ -31,12 +31,12 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 7 | 21 | 3 | 3 | 1 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **All** | **101** | **9** | **20** | **12** | **2** | **3** |
 
 ### Apple 2
 
@@ -163,7 +163,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Acquire and release memory ordering atomics | 🔵 | Checked by the compiler's tests, not on the device. | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | A shader that uses them does not compile. | | |
 | Integer coordinate offsets for texture reads and atomics | 🔵 | Reads are checked with offsets, atomic operations are not. | | |
-| Generic address space | ⬜ | Not written yet. | | |
+| Generic address space | 🟡 | A non-literal null threadgroup pointer converted to generic becomes non-null because threadgroup memory begins at offset 0. | | `compute.generic-address-space` |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`, `msaa.depth-and-stencil-resolve` |
 | Quad-scoped reduction operations | ✅ | | | `compute.quad-permute-and-reduce` |
