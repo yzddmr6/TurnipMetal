@@ -26,7 +26,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 
 | Family | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Apple 2 | 24 | 2 | 1 | 1 | 0 | 2 |
+| Apple 2 | 25 | 2 | 1 | 0 | 0 | 2 |
 | Apple 3 | 15 | 1 | 3 | 0 | 0 | 0 |
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
@@ -36,19 +36,19 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **All** | **102** | **9** | **19** | **12** | **2** | **3** |
 
 ### Apple 2
 
 | Feature | State | What is missing | Open | Cases |
 | --- | :---: | --- | --- | --- |
 | Separate depth and stencil attachments | 🟡 | Depth16Unorm beside a stencil attachment is refused; other pairs work. | | `depth-stencil.two-textures`, `depth-stencil.one-loaded-one-cleared`, `depth-stencil.halves-of-two-textures`, `depth-stencil.resolves-apart`, `depth-stencil.two-memoryless`, `depth-stencil.two-sizes` |
-| PVRTC pixel formats | ⬜ | Refused. The textures would have to be decoded when they are filled. | | |
 | Fast resource loading | 🔵 | No case loads a file. | | |
 | Depth sample compare bias and gradient | 🔵 | Comparisons are checked at a given level only, not with a bias or gradient. | | |
 | MetalKit | ⚙️ | Metal's own code over the driver's ordinary calls. | | |
 | Metal performance shaders | ⚙️ | Metal's own kernels; the driver compiles and runs them. | | |
 | Programmable blending | ✅ | | | `blend.read-the-attachment`, `blend.read-what-another-pipeline-drew`, `texture.formats-attachment` |
+| PVRTC pixel formats | ✅ | Decoded to RGBA8 when filled (CPU for replaceRegion:, compute step for buffer-to-texture copies). Uses 8x-16x texture memory; partial uploads, MTLBlitOptionRowLinearPVRTC, non-power-of-two sizes, generateMipmaps, CPU/buffer readback, and sparse/memoryless PVRTC are refused. | | `compressed.pvrtc` |
 | EAC/ETC pixel formats | ✅ | | | `compressed.etc2-and-eac` |
 | ASTC pixel formats | ✅ | | | `compressed.astc` |
 | Wide color pixel format | ✅ | | | `texture.formats-read`, `texture.formats-render` |

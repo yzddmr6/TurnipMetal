@@ -2,6 +2,7 @@
 #import "Transfers.h"
 #import "CounterSamples.h"
 #import "IndirectCommands.h"
+#include "Pvrtc.h"
 
 #include <algorithm>
 
@@ -11,12 +12,18 @@ VkOffset3D offset(MTLOrigin origin) { return {int32_t(origin.x), int32_t(origin.
 VkExtent3D extent(MTLSize size) { return {uint32_t(size.width), uint32_t(size.height), uint32_t(size.depth)}; }
 
 // Whether texels can be moved in and out as they are.
-bool isPlain(AdrenoTexture *texture) { return texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
+bool isPlain(AdrenoTexture *texture) {
+    return texture->_image && !format::isPVRTC(texture->_shape.pixelFormat) && texture->_format == format::info(texture->_shape.pixelFormat).format;
+}
 
 // Whether a copy of texels from one to the other is one of their bytes. The compositor's frames have others than their pixel format says, and
 // are converted, but between two of them.
 bool converts(AdrenoTexture *source, AdrenoTexture *destination) { return source->_tenBit != destination->_tenBit; }
 bool canCopy(AdrenoTexture *source, AdrenoTexture *destination) {
+    if (format::isPVRTC(source->_shape.pixelFormat) || format::isPVRTC(destination->_shape.pixelFormat)) {
+        const MTLPixelFormat a = source->_shape.pixelFormat, b = destination->_shape.pixelFormat;
+        return source->_image && destination->_image && format::isPVRTC(a) && (a == b || a == format::twin(b));
+    }
     const auto isWhole = [](AdrenoTexture *one) { return isPlain(one) || one->_tenBit; };
     return isWhole(source) && isWhole(destination) &&
            (!converts(source, destination) || source->_shape.pixelFormat == destination->_shape.pixelFormat);
@@ -138,6 +145,46 @@ bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size,
         _recording.hazards.beginScope();
         return copy({texels, 0, 0, {}}, destination, size);
     }
+    if (format::isPVRTC(destination.texture->_shape.pixelFormat)) {
+        const TextureShape &shape = destination.texture->_shape;
+        const MTLSize levelSize = shape.sizeOfLevel(destination.level);
+        const bool whole = destination.level < shape.levels && destination.slice < shape.slices() && !destination.origin.x &&
+                           !destination.origin.y && !destination.origin.z && size.width == levelSize.width && size.height == levelSize.height &&
+                           size.depth == 1;
+        const bool is2bpp = format::info(shape.pixelFormat).blockWidth == 8;
+        const size_t needed = pvrtc::encodedBytes(uint32_t(size.width), uint32_t(size.height), is2bpp);
+        if (!whole || options != MTLBlitOptionNone || source.offset > source.buffer->_length || needed > source.buffer->_length - source.offset)
+            return false;
+        AdrenoBuffer *staging = [[AdrenoBuffer alloc] initWithDevice:_recording.device
+                                                              length:size.width * size.height * sizeof(uint32_t)
+                                                             options:MTLResourceStorageModePrivate];
+        if (!staging) return false;
+        const adreno::PvrtcRows rows = {
+            .source = source.buffer->_address + source.offset,
+            .destination = staging->_address,
+            .width = uint32_t(size.width),
+            .height = uint32_t(size.height),
+            .blocksX = pvrtc::blocksX(uint32_t(size.width), is2bpp),
+            .blocksY = pvrtc::blocksY(uint32_t(size.height)),
+            .flags = (is2bpp ? 1u : 0u) | (format::pvrtcHasAlpha(shape.pixelFormat) ? 2u : 0u),
+        };
+        if (_serial) _recording.hazards.beginScope();
+        _recording.upkeep.retain(source.buffer);
+        _recording.upkeep.retain(staging);
+        _recording.upkeep.retain(destination.texture);
+        _recording.step(adreno::Step::DecodePVRTC, _recording.upkeep.copy(&rows, sizeof rows).address, uint32_t(size.width), uint32_t(size.height),
+                        {source.buffer->_memory}, staging->_memory);
+        _recording.hazards.beginScope();
+        _recording.hazards.access(staging->_memory, bit(UnitTransfer), 0);
+        _recording.hazards.access(destination.texture->_memory, 0, bit(UnitTransfer));
+        _recording.recordBarrier();
+        const VkBufferImageCopy region = {
+            .imageSubresource = [destination.texture layersOfLevel:destination.level slice:destination.slice count:1],
+            .imageExtent = extent(size),
+        };
+        adreno::copy(_recording.commands(), staging->_address, destination.texture->_image, region);
+        return true;
+    }
     VkBufferImageCopy region;
     if (!describe(destination, source, size, options, &region)) return false;
     order(source.buffer, destination.texture);
@@ -212,6 +259,7 @@ bool Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination) {
 }
 
 void Transfers::generateMipmaps(AdrenoTexture *texture) {
+    if (format::isPVRTC(texture->_shape.pixelFormat)) return _recording.fail(@"generateMipmapsForTexture: on a PVRTC texture");
     const NSUInteger slices = texture->_shape.slices();
     for (NSUInteger level = 1; level < texture->_shape.levels; level++) {
         const MTLSize from = texture->_shape.sizeOfLevel(level - 1), to = texture->_shape.sizeOfLevel(level);

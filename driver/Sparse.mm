@@ -21,7 +21,9 @@ MTLSize sparseTileSize(MTLTextureType type, MTLPixelFormat format, NSUInteger sa
     const bool oneRow = type == MTLTextureType1D || type == MTLTextureType1DArray || type == MTLTextureTypeTextureBuffer;
     const bool pairs = info.blockWidth == 2 && info.blockHeight == 1;               // two texels that share their chroma, which lie in rows
     const bool twoPlanes = info.aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-    if (info.format == VK_FORMAT_UNDEFINED || format::coded(format) || oneRow || pairs || twoPlanes || !samples || !tileBytes) return {};
+    if (info.format == VK_FORMAT_UNDEFINED || format::coded(format) || format::isPVRTC(format) || oneRow || pairs || twoPlanes || !samples ||
+        !tileBytes)
+        return {};
     const adreno::TileShape shape = adreno::tileShape(uint32_t(info.blockBytes * samples), uint32_t(tileBytes));
     return MTLSizeMake(shape.width * info.blockWidth, shape.height * info.blockHeight, 1);
 }

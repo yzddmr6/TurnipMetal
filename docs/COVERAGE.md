@@ -26,7 +26,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 
 | 家族 | ✅ | 🔵 | 🟡 | ⬜ | ⛔ | ⚙️ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Apple 2 | 24 | 2 | 1 | 1 | 0 | 2 |
+| Apple 2 | 25 | 2 | 1 | 0 | 0 | 2 |
 | Apple 3 | 15 | 1 | 3 | 0 | 0 | 0 |
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
@@ -36,19 +36,19 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **102** | **9** | **19** | **12** | **2** | **3** |
 
 ### Apple 2
 
 | 功能 | 状态 | 缺什么 | 正在做 | 用例 |
 | --- | :---: | --- | --- | --- |
 | Separate depth and stencil attachments | 🟡 | Depth16Unorm 不能和模板附件同时使用，其他组合可以。 | | `depth-stencil.two-textures`、`depth-stencil.one-loaded-one-cleared`、`depth-stencil.halves-of-two-textures`、`depth-stencil.resolves-apart`、`depth-stencil.two-memoryless`、`depth-stencil.two-sizes` |
-| PVRTC pixel formats | ⬜ | 创建时报错。需要在写入贴图时解码。 | | |
 | Fast resource loading | 🔵 | 没有用例加载文件。 | | |
 | Depth sample compare bias and gradient | 🔵 | 比较采样只核对过指定层级，没有核对偏移和梯度。 | | |
 | MetalKit | ⚙️ | 系统框架自己的代码，只用到驱动的普通接口。 | | |
 | Metal performance shaders | ⚙️ | 系统框架自带计算函数，驱动只负责编译和运行。 | | |
 | Programmable blending | ✅ | | | `blend.read-the-attachment`、`blend.read-what-another-pipeline-drew`、`texture.formats-attachment` |
+| PVRTC pixel formats | ✅ | 写入贴图时解码为 RGBA8 保存（replaceRegion: 由 CPU 解码，buffer-to-texture 由内置计算步骤解码）。显存占用为原格式的 8 到 16 倍；不支持部分区域上传、MTLBlitOptionRowLinearPVRTC、非 2 的幂尺寸、generateMipmaps、读回压缩字节以及稀疏或 memoryless PVRTC。 | | `compressed.pvrtc` |
 | EAC/ETC pixel formats | ✅ | | | `compressed.etc2-and-eac` |
 | ASTC pixel formats | ✅ | | | `compressed.astc` |
 | Wide color pixel format | ✅ | | | `texture.formats-read`、`texture.formats-render` |

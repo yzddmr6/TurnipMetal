@@ -4,6 +4,7 @@
 #pragma once
 #include "Format.h"
 #include <algorithm>
+#include <vector>
 
 namespace expect {
 
@@ -172,6 +173,90 @@ inline std::array<uint8_t, 16> astcVoidExtentHdr(const std::array<uint16_t, 4> &
     std::array<uint8_t, 16> bytes{0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     for (size_t i = 0; i < 4; i++) bytes[8 + 2 * i] = uint8_t(halves[i]), bytes[9 + 2 * i] = uint8_t(halves[i] >> 8);
     return bytes;
+}
+
+// PVRTC1 (2bpp and 4bpp, RGB and RGBA), from the Khronos Data Format Specification 1.3, chapter 22.
+inline uint32_t pvrtcTwiddle(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    uint32_t limit = std::min(width, height), extra = width < height ? y : x, out = 0, shift = 0;
+    for (uint32_t bit = 1; bit < limit; bit <<= 1, shift++) {
+        if (y & bit) out |= 1u << (2 * shift);
+        if (x & bit) out |= 1u << (2 * shift + 1);
+    }
+    return out | ((extra >> shift) << (2 * shift));
+}
+
+inline std::vector<Texel> decodePVRTC(const uint8_t *bytes, uint32_t width, uint32_t height, bool is2bpp, bool hasAlpha, bool srgb = false) {
+    const uint32_t bw = is2bpp ? 8u : 4u, cx = std::max((width + bw - 1u) / bw, 2u), cy = std::max((height + 3u) / 4u, 2u);
+    const uint32_t gridW = cx * bw, gridH = cy * 4u;
+    const auto wordAt = [&](uint32_t bx, uint32_t by) {
+        const uint8_t *at = bytes + size_t(pvrtcTwiddle(bx, by, cx, cy)) * 8u;
+        return std::pair(uint32_t(littleEndian(at, 4)), uint32_t(littleEndian(at + 4, 4)));
+    };
+    const auto colorA = [](uint32_t c) -> std::array<uint32_t, 4> {
+        if (c & 0x8000u) {
+            uint32_t b4 = c >> 1 & 15;
+            return {c >> 10 & 31, c >> 5 & 31, b4 << 1 | b4 >> 3, 15};
+        }
+        uint32_t r4 = c >> 8 & 15, g4 = c >> 4 & 15, b3 = c >> 1 & 7;
+        return {r4 << 1 | r4 >> 3, g4 << 1 | g4 >> 3, b3 << 2 | b3 >> 1, c >> 11 & 14};
+    };
+    const auto colorB = [](uint32_t c) -> std::array<uint32_t, 4> {
+        if (c & 0x80000000u) return {c >> 26 & 31, c >> 21 & 31, c >> 16 & 31, 15};
+        uint32_t r4 = c >> 24 & 15, g4 = c >> 20 & 15, b4 = c >> 16 & 15;
+        return {r4 << 1 | r4 >> 3, g4 << 1 | g4 >> 3, b4 << 1 | b4 >> 3, c >> 27 & 14};
+    };
+    const auto direct2bpp = [&](uint32_t x, uint32_t y) -> uint32_t {
+        uint32_t wx = x % gridW, wy = y % gridH, lx = wx & 7, ly = wy & 3;
+        auto [mod, col] = wordAt(wx / 8, wy / 4);
+        if (!(col & 1u)) return (mod >> (ly * 8 + lx) & 1u) ? 8u : 0u;
+        if (lx == 0 && ly == 0) return (mod & 2u) ? 8u : 0u;
+        if (lx == 4 && ly == 2 && (mod & 1u)) return (mod & (1u << 21)) ? 8u : 0u;
+        constexpr uint32_t weights[4] = {0, 3, 5, 8};
+        return weights[mod >> (ly * 8 + (lx & ~1u)) & 3u];
+    };
+    std::vector<Texel> out(size_t(width) * height);
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++) {
+            uint32_t sx = x + gridW - bw / 2, sy = y + gridH - 2;
+            uint32_t px = (sx / bw) % cx, qx = (px + 1) % cx, py = (sy / 4) % cy, qy = (py + 1) % cy;
+            uint32_t u = sx % bw, v = sy % 4;
+            uint32_t w00 = (bw - u) * (4 - v), w10 = u * (4 - v), w01 = (bw - u) * v, w11 = u * v;
+            uint32_t cp = wordAt(px, py).second, cq = wordAt(qx, py).second, cr = wordAt(px, qy).second, cs = wordAt(qx, qy).second;
+            auto upscale = [&](auto extract) {
+                auto a = extract(cp), b = extract(cq), c = extract(cr), d = extract(cs);
+                std::array<uint32_t, 4> res;
+                for (int i = 0; i < 4; i++) {
+                    uint32_t sum = a[i] * w00 + b[i] * w10 + c[i] * w01 + d[i] * w11;
+                    if (is2bpp) sum >>= 1;
+                    res[i] = i < 3 ? (sum >> 1) + (sum >> 6) : sum + (sum >> 4);
+                }
+                return res;
+            };
+            auto a = upscale(colorA), b = upscale(colorB);
+            auto [mod, col] = wordAt(x / bw, y / 4);
+            uint32_t lx = x % bw, ly = y % 4, weight = 0;
+            bool punchthrough = false;
+            if (!is2bpp) {
+                uint32_t code = mod >> (2 * (ly * 4 + lx)) & 3u;
+                if (col & 1u) weight = code == 0 ? 0 : code == 3 ? 8 : 4, punchthrough = code == 2;
+                else weight = code == 0 ? 0 : code == 1 ? 3 : code == 2 ? 5 : 8;
+            } else if (!(col & 1u) || ((lx ^ ly) & 1u) == 0) {
+                weight = direct2bpp(x, y);
+            } else if (!(mod & 1u)) {
+                weight = (direct2bpp(x + gridW - 1, y) + direct2bpp(x + 1, y) + direct2bpp(x, y + gridH - 1) + direct2bpp(x, y + 1) + 2) >> 2;
+            } else if (!(mod & (1u << 20))) {
+                weight = (direct2bpp(x + gridW - 1, y) + direct2bpp(x + 1, y) + 1) >> 1;
+            } else {
+                weight = (direct2bpp(x, y + gridH - 1) + direct2bpp(x, y + 1) + 1) >> 1;
+            }
+            Texel &texel = out[size_t(y) * width + x];
+            for (int i = 0; i < 3; i++) {
+                double value = ((a[i] * (8 - weight) + b[i] * weight) >> 3) / 255.;
+                texel[i] = srgb ? linearFromSrgb(value) : value;
+            }
+            texel[3] = !hasAlpha ? 1. : punchthrough ? 0. : ((a[3] * (8 - weight) + b[3] * weight) >> 3) / 255.;
+        }
+    return out;
 }
 
 }  // namespace expect

@@ -91,6 +91,14 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "pvrtc"
+paths = ["driver/Pvrtc.h", "tests/pvrtc.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/pvrtc.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "driver-contract"
 paths = ["driver/", "tools/metal_driver.py", "tests/driver_contract.py", "tests/objc_images.py"]
 needs = ["MACOS_SHARED_CACHE", "METAL_DRIVER"]

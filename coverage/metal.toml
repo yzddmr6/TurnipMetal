@@ -14,7 +14,7 @@ apple2 = [
   { name = "Metal performance shaders", status = "system", en = "Metal's own kernels; the driver compiles and runs them.", zh = "系统框架自带计算函数，驱动只负责编译和运行。" },
   { name = "Programmable blending", status = "tested", cases = ["blend.read-the-attachment", "blend.read-what-another-pipeline-drew", "texture.formats-attachment"] },
   { name = "Separate depth and stencil attachments", status = "partial", cases = ["depth-stencil.two-textures", "depth-stencil.one-loaded-one-cleared", "depth-stencil.halves-of-two-textures", "depth-stencil.resolves-apart", "depth-stencil.two-memoryless", "depth-stencil.two-sizes"], en = "Depth16Unorm beside a stencil attachment is refused; other pairs work.", zh = "Depth16Unorm 不能和模板附件同时使用，其他组合可以。" },
-  { name = "PVRTC pixel formats", status = "missing", en = "Refused. The textures would have to be decoded when they are filled.", zh = "创建时报错。需要在写入贴图时解码。" },
+  { name = "PVRTC pixel formats", status = "tested", cases = ["compressed.pvrtc"], en = "Decoded to RGBA8 when filled (CPU for replaceRegion:, compute step for buffer-to-texture copies). Uses 8x-16x texture memory; partial uploads, MTLBlitOptionRowLinearPVRTC, non-power-of-two sizes, generateMipmaps, CPU/buffer readback, and sparse/memoryless PVRTC are refused.", zh = "写入贴图时解码为 RGBA8 保存（replaceRegion: 由 CPU 解码，buffer-to-texture 由内置计算步骤解码）。显存占用为原格式的 8 到 16 倍；不支持部分区域上传、MTLBlitOptionRowLinearPVRTC、非 2 的幂尺寸、generateMipmaps、读回压缩字节以及稀疏或 memoryless PVRTC。" },
   { name = "EAC/ETC pixel formats", status = "tested", cases = ["compressed.etc2-and-eac"] },
   { name = "ASTC pixel formats", status = "tested", cases = ["compressed.astc"] },
   { name = "Wide color pixel format", status = "tested", cases = ["texture.formats-read", "texture.formats-render"] },
