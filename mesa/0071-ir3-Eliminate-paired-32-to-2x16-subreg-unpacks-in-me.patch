@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mgt <lwzbill@foxmail.com>
+Date: Sat, 2 Jan 2027 18:41:33 +0800
+Subject: [PATCH] ir3: Eliminate paired 32-to-2x16 subreg unpacks in mergedregs
+ mode
+
+In mergedregs mode, a 32-bit GPR in r0..r23 overlays two adjacent 16-bit
+half-GPRs, and ir3_ra already eliminates single-half subreg moves
+(cov.u32u16 and shr.b ..., 16) when the source is killed.  However, because
+lower_pack_split lowers nir_op_unpack_32_2x16 into two separate scalar
+instructions, the source is not yet killed at the first of the pair.  RA
+therefore fails to reuse the source for that half, leaving an extra
+cov.u32u16 or shr.b instruction and breaking adjacency for (rpt) merging.
+Splitting before nir_opt_vectorize also prevents consumers of the two
+halves from vectorizing.
+
+Recombine same-block scalar {u2u16/i2i16(x), u2u16/i2i16(ushr/ishr(x, 16))}
+pairs back into nir_op_unpack_32_2x16 right before nir_opt_vectorize in
+mergedregs mode, and emit a single OPC_UNPACK_2X16_MACRO with a 2-component
+half destination (wrmask = 0x3) followed by OPC_META_SPLIT.  Both halves
+stay in a half-only merge set, preserving the same-halfness interval-tree
+invariant, while RA can kill the 32-bit source once and allocate both
+halves over it via IR3_SUBREG_MOVE_BOTH.  After RA and copy lowering,
+ir3_remove_noop_subreg_moves removes no-op unpacks and lowers any
+non-overlapping fallback to cov.u32u16 + shr.b in overlap-safe order.
+
+Also propagate IR3_REG_HALF in ir3_shared_ra's split() and handle_split()
+so spilling a multi-component half shared destination stays valid.
+
+Co-Authored-By: Gemini 2.5 Pro <noreply@google.com>
+---
+ src/freedreno/ir3/disasm-a3xx.c      |   1 +
+ src/freedreno/ir3/instr-a3xx.h       |   1 +
+ src/freedreno/ir3/ir3.c              |  11 +++
+ src/freedreno/ir3/ir3.h              |   1 +
+ src/freedreno/ir3/ir3_compiler_nir.c |  65 +++++++++++++++-
+ src/freedreno/ir3/ir3_context.c      | 110 +++++++++++++++++++++++++++
+ src/freedreno/ir3/ir3_ra.c           |   2 +-
+ src/freedreno/ir3/ir3_shared_ra.c    |   9 ++-
+ src/freedreno/ir3/ir3_validate.c     |  11 +++
+ 9 files changed, 205 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/ir3/disasm-a3xx.c b/src/freedreno/ir3/disasm-a3xx.c
+index ac4b8d6..29e8128 100644
+--- a/src/freedreno/ir3/disasm-a3xx.c
++++ b/src/freedreno/ir3/disasm-a3xx.c
+@@ -206,6 +206,7 @@ static const struct opc_info {
+    OPC(1, OPC_READ_FIRST_MACRO, read_first.macro),
+    OPC(1, OPC_SCAN_MACRO, scan.macro),
+    OPC(1, OPC_SCAN_CLUSTERS_MACRO, scan_clusters.macro),
++   OPC(1, OPC_UNPACK_2X16_MACRO, unpack_2x16.macro),
+    OPC(1, OPC_SHPS_MACRO, shps.macro),
+    OPC(1, OPC_PUSH_CONSTS_LOAD_MACRO, push_consts_load.macro),
+ 
+diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
+index 115f397..a21d65b 100644
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -115,6 +115,7 @@ typedef enum {
+    /* Macros that expand to a loop */
+    OPC_SCAN_MACRO      = _OPC(1, 58),
+    OPC_SCAN_CLUSTERS_MACRO = _OPC(1, 60),
++   OPC_UNPACK_2X16_MACRO = _OPC(1, 61),
+ 
+    /* category 2: */
+    OPC_ADD_F           = _OPC(2, 0),
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 1ceb90c..2981481 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -1778,6 +1778,8 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+          else
+             return flags == 0;
+          break;
++      case OPC_UNPACK_2X16_MACRO:
++         return flags == (instr->dsts[0]->flags & IR3_REG_SHARED);
+       case OPC_MOVS:
+          if (n == 0) {
+             valid_flags = IR3_REG_SHARED;
+@@ -2176,6 +2178,15 @@ ir3_is_subreg_move(struct ir3_instruction *instr)
+           (shamt->flags & IR3_REG_IMMED) && shamt->uim_val == 16) {
+          return IR3_SUBREG_MOVE_UPPER;
+       }
++   } else if (instr->opc == OPC_UNPACK_2X16_MACRO) {
++      struct ir3_register *src = instr->srcs[0];
++      struct ir3_register *dst = instr->dsts[0];
++
++      if ((dst->flags & IR3_REG_HALF) && dst->wrmask == 0x3 &&
++          is_unmodified_full_gpr(src) &&
++          (src->flags & IR3_REG_SHARED) == (dst->flags & IR3_REG_SHARED)) {
++         return IR3_SUBREG_MOVE_BOTH;
++      }
+    }
+ 
+    return IR3_SUBREG_MOVE_NONE;
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 2d4223e..a73899d 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -1395,6 +1395,7 @@ enum ir3_subreg_move {
+    IR3_SUBREG_MOVE_NONE,
+    IR3_SUBREG_MOVE_LOWER,
+    IR3_SUBREG_MOVE_UPPER,
++   IR3_SUBREG_MOVE_BOTH,
+ };
+ 
+ enum ir3_subreg_move ir3_is_subreg_move(struct ir3_instruction *instr);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index e3f78ff..ae4fe7c 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -616,6 +616,31 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+       return;
+    }
+ 
++   if (alu->op == nir_op_unpack_32_2x16) {
++      assert(dst_sz == 2 && dst_bitsize == 16);
++      nir_alu_src *asrc = &alu->src[0];
++      struct ir3_instruction *src =
++         ir3_get_src_shared(ctx, &asrc->src, use_shared)[asrc->swizzle[0]];
++      compile_assert(ctx, src);
++      if (ctx->compiler->mergedregs) {
++         struct ir3_instruction *unpack =
++            ir3_build_instr(b, OPC_UNPACK_2X16_MACRO, 1, 1);
++         unpack->cat1.src_type = TYPE_U32;
++         unpack->cat1.dst_type = TYPE_U16;
++         struct ir3_register *dst_reg = __ssa_dst(unpack);
++         dst_reg->flags |= IR3_REG_HALF | (use_shared ? IR3_REG_SHARED : 0);
++         dst_reg->wrmask = 0x3;
++         __ssa_src(unpack, src, 0);
++         ir3_split_dest(b, def, unpack, 0, 2);
++      } else {
++         def[0] = ir3_COV(b, src, TYPE_U32, TYPE_U16);
++         def[1] = ir3_COV(b, ir3_SHR_B(b, src, 0, create_immed(b, 16), 0),
++                          TYPE_U32, TYPE_U16);
++      }
++      ir3_put_def(ctx, &alu->def);
++      return;
++   }
++
+    assert(dst_sz <= ARRAY_SIZE(src[0].rpts));
+ 
+    for (int i = 0; i < info->num_inputs; i++) {
+@@ -5796,12 +5821,41 @@ is_noop_subreg_move(struct ir3_instruction *instr)
+ 
+    struct ir3_register *src = instr->srcs[0];
+    struct ir3_register *dst = instr->dsts[0];
+-   unsigned offset = subreg_move == IR3_SUBREG_MOVE_LOWER ? 0 : 1;
++   unsigned offset = subreg_move == IR3_SUBREG_MOVE_UPPER ? 1 : 0;
+ 
+    return ra_num_to_physreg(dst->num, dst->flags) ==
+           ra_num_to_physreg(src->num, src->flags) + offset;
+ }
+ 
++static void
++lower_unpack_2x16(struct ir3_instruction *instr)
++{
++   struct ir3_register *dst = instr->dsts[0];
++   struct ir3_register *src = instr->srcs[0];
++   unsigned dst_flags = dst->flags & (IR3_REG_HALF | IR3_REG_SHARED);
++   unsigned src_flags = src->flags & IR3_REG_SHARED;
++   unsigned kill_flag = src->flags & IR3_REG_KILL;
++   physreg_t dst_physreg = ra_num_to_physreg(dst->num, dst->flags);
++   physreg_t src_physreg = ra_num_to_physreg(src->num, src->flags);
++   unsigned dst_hi_num = ra_physreg_to_num(dst_physreg + 1, dst->flags);
++   bool shr_first = dst_physreg == src_physreg + 1;
++
++   struct ir3_instruction *cov =
++      ir3_instr_create_at(ir3_before_instr(instr), OPC_MOV, 1, 1);
++   cov->cat1.src_type = TYPE_U32;
++   cov->cat1.dst_type = TYPE_U16;
++   ir3_dst_create(cov, dst->num, dst_flags);
++   ir3_src_create(cov, src->num, src_flags | (shr_first ? kill_flag : 0));
++
++   struct ir3_instruction *shr =
++      ir3_instr_create_at(shr_first ? ir3_before_instr(cov)
++                                    : ir3_before_instr(instr),
++                          OPC_SHR_B, 1, 2);
++   ir3_dst_create(shr, dst_hi_num, dst_flags);
++   ir3_src_create(shr, src->num, src_flags | (shr_first ? 0 : kill_flag));
++   ir3_src_create(shr, INVALID_REG, IR3_REG_IMMED)->uim_val = 16;
++}
++
+ static bool
+ ir3_remove_noop_subreg_moves(struct ir3 *ir)
+ {
+@@ -5813,7 +5867,14 @@ ir3_remove_noop_subreg_moves(struct ir3 *ir)
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr_safe (instr, &block->instr_list) {
+-         if (is_noop_subreg_move(instr)) {
++         if (instr->opc == OPC_UNPACK_2X16_MACRO) {
++            if (!(instr->dsts[0]->flags & IR3_REG_UNUSED) &&
++                !is_noop_subreg_move(instr)) {
++               lower_unpack_2x16(instr);
++            }
++            ir3_instr_remove(instr);
++            progress = true;
++         } else if (is_noop_subreg_move(instr)) {
+             ir3_instr_remove(instr);
+             progress = true;
+          }
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+index 25a0a93..4db0129 100644
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -15,6 +15,107 @@
+ #include "nir_intrinsics_indices.h"
+ #include "util/u_math.h"
+ 
++/* Recombine same-block scalar pairs {u2u16(x), u2u16(ushr(x, 16))} back into
++ * nir_op_unpack_32_2x16(x) right before nir_opt_vectorize in mergedregs mode,
++ * so consumers can vectorize and RA can kill x and reuse both halves in place.
++ */
++static bool
++is_trunc_32_to_16(const nir_alu_instr *alu)
++{
++   return (alu->op == nir_op_u2u16 || alu->op == nir_op_i2i16) &&
++          alu->def.num_components == 1 && alu->def.bit_size == 16 &&
++          nir_src_bit_size(alu->src[0].src) == 32;
++}
++
++static bool
++combine_unpack_32_2x16_block(nir_builder *b, nir_block *block)
++{
++   unsigned idx = 0;
++   nir_foreach_instr (instr, block)
++      instr->index = idx++;
++
++   bool progress = false;
++   nir_foreach_instr_safe (instr, block) {
++      if (instr->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *hi = nir_instr_as_alu(instr);
++      if (!is_trunc_32_to_16(hi) || list_is_empty(&hi->def.uses))
++         continue;
++
++      nir_def *hi_src = hi->src[0].src.ssa;
++      if (nir_def_instr(hi_src)->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *shift = nir_instr_as_alu(nir_def_instr(hi_src));
++      if ((shift->op != nir_op_ushr && shift->op != nir_op_ishr) ||
++          shift->def.num_components != 1 || shift->def.bit_size != 32 ||
++          !list_is_singular(&shift->def.uses))
++         continue;
++      if (!nir_src_is_const(shift->src[1].src) ||
++          nir_src_comp_as_uint(shift->src[1].src, shift->src[1].swizzle[0]) != 16)
++         continue;
++
++      nir_def *packed = shift->src[0].src.ssa;
++      uint8_t packed_swiz = shift->src[0].swizzle[0];
++      if (nir_def_instr(packed)->type == nir_instr_type_load_const)
++         continue;
++
++      nir_alu_instr *lo = NULL;
++      nir_foreach_use (use, packed) {
++         if (nir_src_is_if(use))
++            continue;
++         nir_instr *use_instr = nir_src_use_instr(use);
++         if (!use_instr || use_instr->block != block ||
++             use_instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *cand = nir_instr_as_alu(use_instr);
++         if (!is_trunc_32_to_16(cand) || list_is_empty(&cand->def.uses))
++            continue;
++         if (cand->src[0].swizzle[0] == packed_swiz) {
++            lo = cand;
++            break;
++         }
++      }
++      if (!lo)
++         continue;
++
++      nir_instr *first =
++         lo->instr.index < hi->instr.index ? &lo->instr : &hi->instr;
++      b->cursor = nir_before_instr(first);
++      nir_alu_instr *unpack =
++         nir_alu_instr_create(b->shader, nir_op_unpack_32_2x16);
++      unpack->src[0].src = nir_src_for_ssa(packed);
++      unpack->src[0].swizzle[0] = packed_swiz;
++      nir_def_init(&unpack->instr, &unpack->def, 2, 16);
++      nir_builder_instr_insert(b, &unpack->instr);
++
++      nir_def *lo_ch = nir_channel(b, &unpack->def, 0);
++      nir_def *hi_ch = nir_channel(b, &unpack->def, 1);
++      nir_def_rewrite_uses(&lo->def, lo_ch);
++      nir_def_rewrite_uses(&hi->def, hi_ch);
++      progress = true;
++   }
++   return progress;
++}
++
++static bool
++ir3_nir_combine_unpack_32_2x16(nir_shader *shader)
++{
++   bool progress = false;
++   nir_foreach_function_impl (impl, shader) {
++      nir_builder b = nir_builder_create(impl);
++      bool impl_progress = false;
++      nir_foreach_block (block, impl)
++         impl_progress |= combine_unpack_32_2x16_block(&b, block);
++      if (impl_progress) {
++         nir_progress(true, impl, nir_metadata_control_flow);
++         progress = true;
++      } else {
++         nir_no_progress(impl);
++      }
++   }
++   return progress;
++}
++
+ static bool
+ should_lower_undef(nir_undef_instr *undef)
+ {
+@@ -137,6 +238,15 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+     */
+    NIR_PASS(_, ctx->s, nir_lower_undef_to_zero, should_lower_undef);
+ 
++   if (compiler->mergedregs) {
++      bool combined = false;
++      NIR_PASS(combined, ctx->s, ir3_nir_combine_unpack_32_2x16);
++      if (combined) {
++         NIR_PASS(_, ctx->s, nir_opt_copy_prop);
++         NIR_PASS(_, ctx->s, nir_opt_dce);
++      }
++   }
++
+    bool vectorized = false;
+    NIR_PASS(vectorized, ctx->s, nir_opt_vectorize, ir3_nir_vectorize_filter,
+             NULL);
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index 1eb31f8..f217237 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -1401,7 +1401,7 @@ try_allocate_src_subreg(struct ra_ctx *ctx, struct ra_file *file,
+    if (!ra_reg_is_src(src) || ra_get_file(ctx, src) != file)
+       return ~0;
+ 
+-   unsigned offset = subreg_move == IR3_SUBREG_MOVE_LOWER ? 0 : 1;
++   unsigned offset = subreg_move == IR3_SUBREG_MOVE_UPPER ? 1 : 0;
+    struct ra_interval *src_interval = ra_interval_get(ctx, src->def);
+    physreg_t src_physreg = ra_interval_get_physreg(src_interval) + offset;
+    unsigned file_size = reg_file_size(file, reg);
+diff --git a/src/freedreno/ir3/ir3_shared_ra.c b/src/freedreno/ir3/ir3_shared_ra.c
+index cd78c8b..f021426 100644
+--- a/src/freedreno/ir3/ir3_shared_ra.c
++++ b/src/freedreno/ir3/ir3_shared_ra.c
+@@ -447,6 +447,7 @@ split(struct ir3_register *def, unsigned offset, struct ir3_instruction *before)
+       ir3_instr_create_at(ir3_after_instr(before), OPC_META_SPLIT, 1, 1);
+    split->split.off = offset;
+    struct ir3_register *dst = __ssa_dst(split);
++   dst->flags |= def->flags & IR3_REG_HALF;
+    struct ir3_register *src =
+       ir3_src_create(split, INVALID_REG, def->flags & (IR3_REG_HALF | IR3_REG_SSA));
+    src->wrmask = def->wrmask;
+@@ -556,7 +557,7 @@ try_demote_instruction(struct ra_ctx *ctx, struct ir3_instruction *instr)
+       /* MOVMSK is special and can't be demoted. It also has no sources so must
+        * go before the check below.
+        */
+-      if (instr->opc == OPC_MOVMSK)
++      if (instr->opc == OPC_MOVMSK || instr->opc == OPC_UNPACK_2X16_MACRO)
+          return false;
+ 
+       assert(instr->srcs_count >= 1);
+@@ -680,7 +681,7 @@ try_allocate_src_subreg(struct ra_ctx *ctx, struct ir3_register *reg,
+    if (!ra_reg_is_src(src) || !(src->flags & IR3_REG_SHARED))
+       return ~0;
+ 
+-   unsigned offset = subreg_move == IR3_SUBREG_MOVE_LOWER ? 0 : 1;
++   unsigned offset = subreg_move == IR3_SUBREG_MOVE_UPPER ? 1 : 0;
+    struct ra_interval *src_interval = ra_interval_get(ctx, src->def);
+    physreg_t src_physreg = ra_interval_get_physreg(src_interval) + offset;
+    unsigned file_size = reg_file_size(reg);
+@@ -1086,9 +1087,11 @@ handle_split(struct ra_ctx *ctx, struct ir3_instruction *split)
+    if (src_interval->spill_def) {
+       struct ir3_instruction *spill_split =
+          ir3_instr_create_at(ir3_after_instr(split), OPC_META_SPLIT, 1, 1);
++      unsigned half = src_interval->spill_def->flags & IR3_REG_HALF;
+       struct ir3_register *dst = __ssa_dst(spill_split);
++      dst->flags |= half;
+       struct ir3_register *src =
+-         ir3_src_create(spill_split, INVALID_REG, IR3_REG_SSA);
++         ir3_src_create(spill_split, INVALID_REG, IR3_REG_SSA | half);
+       src->def = src_interval->spill_def;
+       src->wrmask = src_interval->spill_def->wrmask;
+       spill_split->split.off = split->split.off;
+diff --git a/src/freedreno/ir3/ir3_validate.c b/src/freedreno/ir3/ir3_validate.c
+index 53ebac8..f6949a2 100644
+--- a/src/freedreno/ir3/ir3_validate.c
++++ b/src/freedreno/ir3/ir3_validate.c
+@@ -414,6 +414,17 @@ validate_instr(struct ir3_validate_ctx *ctx, struct ir3_instruction *instr)
+          validate_assert(ctx,
+                          reg_class_flags(instr->dsts[instr->dsts_count - 1]) ==
+                             reg_class_flags(instr->srcs[1]));
++      } else if (instr->opc == OPC_UNPACK_2X16_MACRO) {
++         validate_assert(ctx, instr->dsts_count == 1);
++         validate_assert(ctx, instr->srcs_count == 1);
++         validate_assert(ctx, instr->dsts[0]->flags & IR3_REG_HALF);
++         validate_assert(ctx, instr->dsts[0]->wrmask == 0x3);
++         validate_assert(ctx, !(instr->srcs[0]->flags & IR3_REG_HALF));
++         validate_assert(ctx, (instr->srcs[0]->flags & IR3_REG_SHARED) ==
++                              (instr->dsts[0]->flags & IR3_REG_SHARED));
++         validate_assert(ctx, !(instr->srcs[0]->flags &
++                                (IR3_REG_CONST | IR3_REG_IMMED |
++                                 IR3_REG_RELATIV | IR3_REG_SRC_MODS)));
+       } else if (instr->opc == OPC_MOVS) {
+          validate_assert(ctx, instr->dsts[0]->flags & IR3_REG_SHARED);
+          validate_reg_size(ctx, instr->dsts[0], instr->cat1.dst_type);
+-- 
+2.55.0
+
