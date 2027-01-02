@@ -136,8 +136,6 @@ static AdrenoMemory *memoryOf(id<MTLDrawable> drawable) {
     commit->_queue = self;
     for (const Wait &one : _waits) commit->_recordings.front()->waitBeforeAll(one.event, one.value);
     _waits.clear();
-    // Shaders are given a drawable by its slot, so nothing else says who writes it.
-    for (AdrenoMemory *drawable : _drawables) commit->_recordings.front()->hazards.access(drawable, 0, bit(UnitAttachment));
     const id<AdrenoWork> __unsafe_unretained work = commit;
     _submissions->submit(&work, 1);
 }
@@ -155,6 +153,10 @@ static AdrenoMemory *memoryOf(id<MTLDrawable> drawable) {
     for (NSUInteger i = 0; i < count; i++) all.push_back(std::move(((AdrenoCommandBuffer4 *)commandBuffers[i])->_recorded));
     recordOpenPasses(all);
     for (const auto &one : all) commit->_recordings.push_back(std::move(one->recording));
+    // Shaders are given a drawable by its slot, so nothing else says who writes it.
+    for (const auto &one : commit->_recordings)
+        if (std::ranges::any_of(one->segments(), &Segment::commands))
+            for (AdrenoMemory *drawable : _drawables) one->hazards.access(drawable, 0, bit(UnitAttachment));
     if (all.empty()) commit->_recordings.push_back(std::make_unique<Recording>(_device));      // whose end the feedback still tells
     [self submit:commit];
 }

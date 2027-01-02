@@ -1057,6 +1057,167 @@ CASE("metal4.drawables") {
     }
 }
 
+CASE("metal4.drawable-writes", 60) {
+    // Non-command queue work does not mark a drawable as written, while a bindless write in a later command buffer of a commit does.
+    metal4();
+    id<MTL4CommandQueue> own = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+    id<MTLSharedEvent> done = [device newSharedEvent];
+    require(own && alloc && done, @"no queue, allocator or event");
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.drawableSize = CGSizeMake(64, 64);
+    require(layer.residencySet, @"the layer has no residency set");
+    [own addResidencySet:metal4().resident];
+    [own addResidencySet:layer.residencySet];
+
+    uint64_t step = 0;
+    const auto drain = [&] {
+        [own signalEvent:done value:++step];
+        require([done waitUntilSignaledValue:step timeoutMS:10000], @"the queue never finished step %llu", step);
+        [alloc reset];
+    };
+
+    // Part 1: signalEvent:, an empty commit:, and signalDrawable: behind a gate must not bump the surface's use count.
+    @autoreleasepool {
+        id<MTLSharedEvent> gate = [device newSharedEvent];
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        require(drawable && drawable.texture.iosurface, @"no drawable or surface");
+        IOSurfaceRef surface = drawable.texture.iosurface;
+        [own waitForEvent:gate value:1];
+        [own waitForDrawable:drawable];
+        const int32_t before = IOSurfaceGetUseCount(surface);
+        [own signalEvent:done value:++step];
+        id<MTL4CommandBuffer> empty = recorded(^(id<MTL4CommandBuffer>) {}, alloc);
+        [own commit:&empty count:1];
+        [own signalDrawable:drawable];
+        usleep(20000);
+        const int32_t after = IOSurfaceGetUseCount(surface);
+        expect(after == before, @"non-command queue work marked the drawable in use (%d -> %d)", before, after);
+        gate.signaledValue = 1;
+        drain();
+    }
+
+    // Part 2: an empty first command buffer followed by a bindless compute write in the second marks the surface and synchronizes IOSurfaceLock.
+    id<MTLComputePipelineState> paint = made(named(library(@R"metal(
+kernel void paint(texture2d<float, access::write> image [[texture(0)]], constant uint *given [[buffer(0)]],
+                  device atomic_uint *finished [[buffer(1)]], uint2 at [[thread_position_in_grid]]) {
+    float spun = float(at.x);
+    for (uint i = 0; i < given[1]; i++) spun = fract(spun * 1.37 + 0.1);
+    image.write(unpack_unorm4x8_to_float(given[0]).bgra + spun * given[2], at);
+    atomic_fetch_add_explicit(finished, 1, memory_order_relaxed);
+}
+)metal"), @"paint"));
+    id<MTLBuffer> params = used(buffer(12)), finished = used(buffer(4)), readback = used(buffer(64 * 64 * 4));
+    id<MTL4ArgumentTable> arguments = table(2, 1);
+    [arguments setAddress:params.gpuAddress atIndex:0];
+    [arguments setAddress:finished.gpuAddress atIndex:1];
+    const auto writePair = [&](id<MTLTexture> target, uint32_t color, uint32_t rounds) {
+        uint32_t *given = contents<uint32_t>(params);
+        given[0] = color;
+        given[1] = rounds;
+        given[2] = 0;
+        *contents<uint32_t>(finished) = 0;
+        [arguments setTexture:target.gpuResourceID atIndex:0];
+        return std::vector<id<MTL4CommandBuffer>>{
+            recorded(^(id<MTL4CommandBuffer>) {}, alloc),
+            recorded(^(id<MTL4CommandBuffer> commands) {
+                id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+                [encoder setComputePipelineState:paint];
+                [encoder setArgumentTable:arguments];
+                [encoder dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [encoder endEncoding];
+            }, alloc),
+        };
+    };
+
+    @autoreleasepool {
+        id<MTLSharedEvent> gate = [device newSharedEvent];
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        require(drawable && drawable.texture.iosurface, @"no drawable or surface");
+        IOSurfaceRef surface = drawable.texture.iosurface;
+        [own waitForEvent:gate value:1];
+        [own waitForDrawable:drawable];
+        const int32_t before = IOSurfaceGetUseCount(surface);
+        std::vector<id<MTL4CommandBuffer>> pair = writePair(drawable.texture, 0xff112233, 1);
+        [own commit:pair.data() count:pair.size()];
+        usleep(20000);
+        const int32_t after = IOSurfaceGetUseCount(surface);
+        expect(after > before, @"bindless write in the second command buffer left the drawable unmarked (%d -> %d)", before, after);
+        [own signalDrawable:drawable];
+        gate.signaledValue = 1;
+        drain();
+    }
+
+    uint32_t rounds = 64;
+    for (;; rounds *= 2) {
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            require(drawable, @"no drawable for calibration");
+            [own waitForDrawable:drawable];
+            std::vector<id<MTL4CommandBuffer>> pair = writePair(drawable.texture, 0xff00ff00, rounds);
+            __block double elapsed = 0;
+            MTL4CommitOptions *options = [MTL4CommitOptions new];
+            dispatch_semaphore_t told = dispatch_semaphore_create(0);
+            [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+                elapsed = feedback.GPUEndTime - feedback.GPUStartTime;
+                dispatch_semaphore_signal(told);
+            }];
+            [own commit:pair.data() count:pair.size() options:options];
+            [own signalDrawable:drawable];
+            drain();
+            require(!dispatch_semaphore_wait(told, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), @"no calibration feedback");
+            if (elapsed > 0.001) break;
+            require(rounds < (1u << 22), @"the GPU takes no time for %u rounds a pixel", rounds);
+        }
+    }
+
+    constexpr int frames = 20;
+    int early = 0, close = 0;
+    for (uint32_t frame = 0; frame < frames; frame++) {
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            require(drawable && drawable.texture.iosurface, @"no drawable for frame %u", frame);
+            IOSurfaceRef surface = drawable.texture.iosurface;
+            const uint32_t color = 0xff000000 | ((frame + 1) * 0x090503u);
+            [own waitForDrawable:drawable];
+            std::vector<id<MTL4CommandBuffer>> pair = writePair(drawable.texture, color, rounds);
+            __block double ended = 0;
+            MTL4CommitOptions *options = [MTL4CommitOptions new];
+            dispatch_semaphore_t told = dispatch_semaphore_create(0);
+            [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+                ended = feedback.GPUEndTime;
+                dispatch_semaphore_signal(told);
+            }];
+            [own commit:pair.data() count:pair.size() options:options];
+            const uint64_t looked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            require(!IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr), @"cannot lock drawable surface");
+            const uint32_t seen = *contents<uint32_t>(finished);
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            early += seen != 64 * 64;
+            id<MTL4CommandBuffer> copy = recorded(^(id<MTL4CommandBuffer> commands) {
+                id<MTL4ComputeCommandEncoder> copying = [commands computeCommandEncoder];
+                [copying barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+                [copying copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(64, 64, 1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:256
+                    destinationBytesPerImage:256 * 64];
+                [copying endEncoding];
+            }, alloc);
+            [own commit:&copy count:1];
+            [own signalDrawable:drawable];
+            drain();
+            require(!dispatch_semaphore_wait(told, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), @"no frame feedback");
+            close += ended * 1e9 > double(looked);
+            const uint32_t *pixels = contents<uint32_t>(readback);
+            require(pixels[0] == color && pixels[4095] == color, @"frame %u wrote %#x and %#x instead of %#x", frame, pixels[0], pixels[4095], color);
+        }
+    }
+    expect(!early, @"%d of %d IOSurfaceLocks returned before the second command buffer finished", early, frames);
+    expect(close > frames / 10, @"in only %d of %d rounds was the GPU still painting, too few to show anything", close, frames);
+}
+
 CASE("fault.metal4-feedback", 60) {
     // A kernel that never ends fails its commit and no other, and says so.
     id<MTLComputePipelineState> endless = made(named(library(@R"metal(
