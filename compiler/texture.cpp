@@ -277,11 +277,9 @@ nir_def *addressTexel(const Call &c, const Shape &s, nir_def *slot, nir_def *coo
 }
 
 // Reads a cube, whose descriptor takes directions only, by sampling a face at the centre of a texel.
-Texel readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, Operands &o, const llvm::Value *sampler) {
+Texel readCubeAt(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, nir_def *texel, nir_def *face, nir_def *layer,
+                 bool hasLevel, nir_def *level, const llvm::Value *sampler, bool code) {
     auto *b = c.b();
-    nir_def *texel = o.index(), *face = o.index(), *layer = s.array ? o.index() : nullptr;
-    const bool hasLevel = o.at + 1 < c.count() && !isZero(o.peek());
-    nir_def *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
     if (sampler) texel = addressTexel(c, s, slot, texel, level, sampler);
     nir_def *dimensions = sizeOfLevel(c, s, slot, level), *size = nir_trim_vector(b, dimensions, 2);
     nir_def *inside = nir_iand(b, nir_ball(b, nir_ult(b, texel, size)), nir_ult_imm(b, face, 6));
@@ -294,11 +292,19 @@ Texel readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number
     nir_def *direction = directions[0];
     for (unsigned i = 1; i < 6; ++i) direction = nir_bcsel(b, nir_ieq_imm(b, face, i), directions[i], direction);
     if (layer) direction = append(b, direction, nir_u2f32(b, layer));
-    Texel result = fetch(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
-                                                       nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+    nir_def *raw = emit(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
+                                                      nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))}, false, 0, code);
+    Texel result = code ? withCode(c, raw) : Texel{raw};
     // A direction past the face's edge leads to the face beside it.
     result.value = nir_bcsel(b, inside, result.value, nir_imm_zero(b, result.value->num_components, result.value->bit_size));
     return result;
+}
+
+Texel readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, Operands &o, const llvm::Value *sampler) {
+    nir_def *texel = o.index(), *face = o.index(), *layer = s.array ? o.index() : nullptr;
+    const bool hasLevel = o.at + 1 < c.count() && !isZero(o.peek());
+    nir_def *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(c.b(), 0);
+    return readCubeAt(c, s, slot, number, texel, face, layer, hasLevel, level, sampler, asksForResidency(c));
 }
 
 constexpr uint64_t readWrite = 3;                      // the access operand: sample, read, write, read_write
@@ -311,6 +317,36 @@ struct Image {
 Image image(const Call &c, const Shape &s, nir_def *coordinate, nir_def *level = nullptr) {
     const Shape a = addressed(s);
     return {c.t.writableSlot(c.operand(0), level), nir_pad_vec4(c.b(), coordinate), a.dim, a.array};
+}
+
+Texel readTexel(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, std::optional<unsigned> coded, uint64_t access,
+                nir_def *coordinate, nir_def *level, const llvm::Value *sampler, bool code) {
+    auto *b = c.b();
+    if (sampler) coordinate = addressTexel(c, s, slot, coordinate, level, sampler);
+    if (access == readWrite) {                         // through the level's writable view, to see what this function wrote
+        auto i = image(c, s, coordinate, level);
+        nir_def *zero = nir_imm_int(b, 0);
+        const auto type = nir_alu_type(number | 32);
+        if (code)
+            return withCode(c, nir_image_heap_sparse_load(b, 5, 32, i.slot, i.coordinate, zero, zero, .image_dim = i.dim, .image_array = i.array,
+                                                          .access = ACCESS_NON_UNIFORM, .dest_type = type));
+        return {nir_image_heap_load(b, 4, 32, i.slot, i.coordinate, zero, zero, .image_dim = i.dim, .image_array = i.array,
+                                    .access = ACCESS_NON_UNIFORM, .dest_type = type)};
+    }
+    llvm::SmallVector<nir_tex_src, 4> sources{nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_coord, coordinate)};
+    if (s.multisampled()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, level));
+    else if (!s.buffer()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, level));
+    nir_def *raw = emit(c, s.multisampled() ? nir_texop_txf_ms : nir_texop_txf, s, number, sources, false, 0, code);
+    Texel texel = code ? withCode(c, raw) : Texel{raw};
+    if (coded) {
+        nir_def *centre = nullptr;
+        if (s.dim == GLSL_SAMPLER_DIM_2D) {
+            centre = nir_fdiv(b, nir_fadd_imm(b, nir_u2f32(b, nir_trim_vector(b, coordinate, 2)), 0.5), sizeInTexels(c, s, slot));
+            if (s.array) centre = append(b, centre, nir_u2f32(b, nir_channel(b, coordinate, 2)));
+        }
+        texel.value = colourOfCodes(c, *coded, s, texel.value, centre);
+    }
+    return texel;
 }
 
 // (texture, [sampler], [i32], coordinate, [face], [layer], [offset], level or sample, access); the sampler and the offset came with the
@@ -336,30 +372,95 @@ Value read(const Call &c) {
         } else o.skip();
     }
     nir_def *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
-    if (sampler) coordinate = addressTexel(c, s, slot, coordinate, level, sampler);
-    if (access == readWrite) {                         // through the level's writable view, to see what this function wrote
-        auto i = image(c, s, coordinate, level);
-        nir_def *zero = nir_imm_int(b, 0);
-        const auto type = nir_alu_type(number | 32);
-        if (asksForResidency(c))
-            return withResidency(c, withCode(c, nir_image_heap_sparse_load(b, 5, 32, i.slot, i.coordinate, zero, zero, .image_dim = i.dim, .image_array = i.array,
-                                                                           .access = ACCESS_NON_UNIFORM, .dest_type = type)));
-        return withResidency(c, {nir_image_heap_load(b, 4, 32, i.slot, i.coordinate, zero, zero, .image_dim = i.dim, .image_array = i.array,
-                                                     .access = ACCESS_NON_UNIFORM, .dest_type = type)});
+    return withResidency(c, readTexel(c, s, slot, number, coded, access, coordinate, level, sampler, asksForResidency(c)));
+}
+
+llvm::Type *texelTypeOfName(const Call &c) {
+    auto name = c.name.rsplit('.').second;                                  // half4 is v4f16, depth is f32
+    unsigned lanes = 1;
+    if (name.consume_front("v")) {
+        if (name.empty() || !isdigit(name.front())) c.refuse();
+        lanes = name.front() - '0';
+        name = name.drop_front();
     }
-    llvm::SmallVector<nir_tex_src, 4> sources{nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_coord, coordinate)};
-    if (s.multisampled()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, level));
-    else if (!s.buffer()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, level));
-    Texel texel = fetch(c, s.multisampled() ? nir_texop_txf_ms : nir_texop_txf, s, number, sources);
-    if (coded) {
-        nir_def *centre = nullptr;
-        if (s.dim == GLSL_SAMPLER_DIM_2D) {
-            centre = nir_fdiv(b, nir_fadd_imm(b, nir_u2f32(b, nir_trim_vector(b, coordinate, 2)), 0.5), sizeInTexels(c, s, slot));
-            if (s.array) centre = append(b, centre, nir_u2f32(b, nir_channel(b, coordinate, 2)));
+    auto &context = c.call.getContext();
+    llvm::Type *lane = name == "f32" ? llvm::Type::getFloatTy(context)
+                     : name == "f16" ? llvm::Type::getHalfTy(context)
+                     : name == "bf16" ? llvm::Type::getBFloatTy(context)
+                     : name == "i32" ? llvm::Type::getInt32Ty(context)
+                     : name == "i16" ? llvm::Type::getInt16Ty(context)
+                     : name == "i8" ? llvm::Type::getInt8Ty(context)
+                     : nullptr;
+    if (!lane) c.refuse();
+    return lanes > 1 ? static_cast<llvm::Type *>(llvm::FixedVectorType::get(lane, lanes)) : lane;
+}
+
+// block_read_<texture|depth>_<shape>: (texture, sampler, coord, [face], [layer], [offset], [level], access, color_out, nack_out, <2 x i32> wh)
+Value blockRead(const Call &c) {
+    auto *b = c.b();
+    const Shape s = shapeOf(c);
+    if (s.dim == GLSL_SAMPLER_DIM_3D || s.multisampled()) c.refuse();
+    llvm::Type *texelType = texelTypeOfName(c);
+    const auto number = numberOf(c, texelType);
+    const auto coded = c.t.codedTexture(c.operand(0));
+    Operands o{c};
+    nir_def *slot = o.slot();
+    const llvm::Value *sampler = o.peek();
+    o.skip();
+    nir_def *coord = o.signedIndex();
+    nir_def *face = s.cube() ? o.index() : nullptr;
+    nir_def *layer = s.array ? o.index() : nullptr;
+    if (s.dim == GLSL_SAMPLER_DIM_2D && !s.cube()) {
+        if (!isZero(o.peek())) coord = nir_iadd(b, coord, o.signedIndex());
+        else o.skip();
+    }
+    const bool hasLevel = !s.buffer() && !isZero(o.peek());
+    nir_def *level = !s.buffer() ? o.index() : nir_imm_int(b, 0);
+    const uint64_t access = o.immediate();
+    if (coded && (access == readWrite || number != nir_type_float || s.cube())) c.refuse("does not take textures of video or BGR10_XR");
+    const llvm::Value *colorOut = o.peek();
+    o.skip();
+    const llvm::Value *nackOut = o.peek();
+    o.skip();
+    const llvm::Value *whValue = o.peek();
+    nir_def *wh = o.next();
+    if (o.at != c.count() || wh->num_components != 2) c.refuse();
+    auto *known = dyn_cast<llvm::Constant>(whValue);
+    auto *w = known ? dyn_cast_or_null<llvm::ConstantInt>(known->getAggregateElement(0u)) : nullptr;
+    auto *h = known ? dyn_cast_or_null<llvm::ConstantInt>(known->getAggregateElement(1u)) : nullptr;
+    if (!w || !h) c.refuse("only constant 2x1 and 1x2 block sizes are supported");
+    const uint64_t width = w->getZExtValue(), height = h->getZExtValue();
+    const bool is1d = s.dim == GLSL_SAMPLER_DIM_1D || s.buffer();
+    if (!((width == 2 && height == 1) || (!is1d && width == 1 && height == 2)))
+        c.refuse("only 2x1 and 1x2 block reads are supported");
+    const bool wantCode = !isZero(nackOut);
+    nir_def *step = is1d ? nir_iadd_imm(b, nir_channel(b, wh, 0), -1) : nir_iadd_imm(b, wh, -1);
+    nir_deref_instr *colorFirst = c.t.deref(colorOut, texelType);
+    const unsigned colorStride = c.t.layout.getTypeAllocSize(texelType);
+    nir_deref_instr *colorBase = nir_build_deref_cast(b, c.t.def(colorOut), colorFirst->modes, colorFirst->type, colorStride);
+    llvm::Type *i8Type = llvm::Type::getInt8Ty(c.call.getContext());
+    nir_deref_instr *nackFirst = wantCode ? c.t.deref(nackOut, i8Type) : nullptr;
+    nir_deref_instr *nackBase = wantCode ? nir_build_deref_cast(b, c.t.def(nackOut), nackFirst->modes, nackFirst->type, 1) : nullptr;
+    for (unsigned k = 0; k < 2; ++k) {
+        nir_def *pos = k ? nir_iadd(b, coord, step) : coord;
+        Texel texel;
+        if (s.cube() && access != readWrite) {
+            texel = readCubeAt(c, s, slot, number, pos, face, layer, hasLevel, level, sampler, wantCode);
+        } else {
+            nir_def *full = pos;
+            if (s.cube()) full = append(b, pos, layer ? nir_iadd(b, face, nir_imul_imm(b, layer, 6)) : face);
+            else if (s.array) full = append(b, pos, layer);
+            texel = readTexel(c, s, slot, number, coded, access, full, level, sampler, wantCode);
         }
-        texel.value = colourOfCodes(c, *coded, s, texel.value, centre);
+        nir_deref_instr *colorDst = k ? nir_build_deref_ptr_as_array(b, colorBase, nir_imm_intN_t(b, k, colorBase->def.bit_size)) : colorBase;
+        c.t.store(colorDst, texelType, {c.t.fit(texel.value, texelType)}, 0);
+        if (wantCode) {
+            nir_def *nack = texel.code ? nir_b2i8(b, nir_inot(b, nir_is_sparse_texels_resident(b, 1, texel.code))) : nir_imm_intN_t(b, 0, 8);
+            nir_deref_instr *nackDst = k ? nir_build_deref_ptr_as_array(b, nackBase, nir_imm_intN_t(b, k, nackBase->def.bit_size)) : nackBase;
+            c.t.store(nackDst, i8Type, {nack}, 0);
+        }
     }
-    return withResidency(c, texel);
+    return {};
 }
 
 void store(nir_builder *b, const Image &i, nir_def *texel, nir_alu_type number) {
@@ -503,6 +604,7 @@ Value emitTexture(const Call &c) {
     auto starts = [&](const char *prefix) { return c.name.starts_with(prefix); };
     if (starts("sample_") || starts("gather_")) return sample(c);
     if (starts("read_")) return read(c);
+    if (starts("block_read_")) return blockRead(c);
     if (starts("write_imageblock_slice_")) return writeSlice(c);
     if (starts("write_")) return write(c);
     if (starts("atomic_")) return atomic(c);

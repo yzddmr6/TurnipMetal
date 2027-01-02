@@ -186,6 +186,13 @@ template <class T> struct sparse_color {
     bool resident() const;
     T value() const;
 };
+template <class T, int W, int H> struct block_color {
+    template <int X, int Y> T value() const;
+};
+template <class T, int W, int H> struct sparse_block_color {
+    template <int X, int Y> bool resident() const;
+    template <int X, int Y> T value() const;
+};
 struct imageblock_layout_implicit {};
 struct imageblock_layout_explicit {};
 enum class imageblock_data_rate { color, sample };
@@ -208,6 +215,10 @@ template <class T, access a = access::sample> struct texture2d : image {
     vec<T, 4> read(uint2, uint = 0) const requires readable<a>;
     vec<T, 4> read(ushort2, ushort = 0) const requires readable<a>;
     vec<T, 4> read(sampler, int2, int2 = 0, uint = 0) const requires readable<a>;
+    template <int W, int H> block_color<vec<T, 4>, W, H> block_read(int2, uint = 0) const requires readable<a>;
+    template <int W, int H> block_color<vec<T, 4>, W, H> block_read(sampler, int2, int2 = 0, uint = 0) const requires readable<a>;
+    template <int W, int H> sparse_block_color<vec<T, 4>, W, H> sparse_block_read(int2, uint = 0) const requires readable<a>;
+    template <int W, int H> sparse_block_color<vec<T, 4>, W, H> sparse_block_read(sampler, int2, int2 = 0, uint = 0) const requires readable<a>;
     void write(vec<T, 4>, uint2, uint = 0) const requires writable<a>;
     void write(vec<T, 4>, ushort2, ushort = 0) const requires writable<a>;
     template <class E, class L> void write(imageblock_slice<E, L>, ushort2, ushort = 0) const requires writable<a>;
@@ -226,6 +237,7 @@ template <class T, access a = access::sample> struct texture2d : image {
 };
 template <class T, access a = access::sample> struct texture2d_array : image {
     vec<T, 4> read(uint2, uint, uint = 0) const requires readable<a>;
+    template <int W, int H> block_color<vec<T, 4>, W, H> block_read(int2, uint, uint = 0) const requires readable<a>;
     void write(vec<T, 4>, uint2, uint, uint = 0) const requires writable<a>;
     template <class E, class L> void write(imageblock_slice<E, L>, ushort2, ushort, ushort = 0) const requires writable<a>;
     template <lookup_option... O> vec<T, 4> sample(sampler, float2, uint, O...) const requires(a == access::sample);
@@ -260,10 +272,12 @@ template <class T, access a = access::read> struct texture2d_ms_array : image {
 };
 template <class T, access a = access::sample> struct depth2d : image {
     T read(uint2, uint = 0) const;
+    template <int W, int H> block_color<T, W, H> block_read(int2, uint = 0) const;
     template <lookup_option... O> T sample_compare(sampler, float2, float, O...) const;
 };
 template <class T, access a = access::read> struct texture_buffer {
     vec<T, 4> read(uint) const requires readable<a>;
+    template <int W, int H> block_color<vec<T, 4>, W, H> block_read(int) const requires readable<a>;
     void write(vec<T, 4>, uint) requires writable<a>;
     uint get_width() const;
 };

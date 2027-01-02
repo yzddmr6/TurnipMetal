@@ -139,7 +139,7 @@ apple7 = [
   { name = "Tensors", status = "partial", cases = ["tensors.bytes", "tensors.types", "tensors.shader", "tensors.sliced", "tensors.of-a-pointer", "tensors.copied", "tensors.refused"], en = "Tensors of more than one plane are refused.", zh = "不支持多平面的张量。" },
   { name = "Performance counter heaps", status = "tested", cases = ["metal4.timestamps"] },
   { name = "Acquire and release memory ordering atomics", status = "untested", en = "Checked by the compiler's tests, not on the device.", zh = "只有编译器测试，没有真机用例。" },
-  { name = "2 x 1 and 1 x 2 block texture reads", status = "missing", en = "A shader that uses them does not compile.", zh = "用到它的着色器不能编译。" },
+  { name = "2 x 1 and 1 x 2 block texture reads", status = "tested", cases = ["texture.block-read"] },
   { name = "Clamp to edge behavior for texture reads", status = "tested", cases = ["texture.read-to-the-edge"] },
   { name = "Integer coordinate offsets for texture reads and atomics", status = "untested", en = "Reads are checked with offsets, atomic operations are not.", zh = "核对过带偏移的读取，没有核对原子操作。" },
   { name = "Generic address space", status = "missing", en = "Not written yet.", zh = "还没有写。" },
