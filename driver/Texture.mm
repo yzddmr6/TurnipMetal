@@ -3,6 +3,7 @@
 #import "Buffer.h"
 #import "Heap.h"
 #import "Sparse.h"
+#include "TextureViews.h"
 #include "../SurfacePixels.h"
 
 #include <algorithm>
@@ -222,12 +223,12 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     };
     // An image for views of any format keeps its channels in another order than the display reads.
     const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed;
-    std::vector<VkFormat> views = anyView ? format::views(_format) : std::vector{_format};
+    std::vector<VkFormat> views = anyView ? format::views(_format) : std::vector<VkFormat>{};
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    if (!anyView && twin != _shape.pixelFormat && !_tenBit) views.push_back(format::info(twin).format);
+    const VkFormat twinFormat = twin != _shape.pixelFormat ? format::info(twin).format : _format;
     // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
-    if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) views.push_back(VK_FORMAT_R64_UINT);
-    const bool isMutable = anyView || views.size() > 1;
+    const bool isMutable = texture_views::resolve(_format, anyView, views, twinFormat, !_tenBit, VK_FORMAT_R64_UINT,
+                                                  _shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic));
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
