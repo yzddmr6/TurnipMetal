@@ -218,6 +218,7 @@ template <class T, access a = access::sample> struct texture2d : image {
     sparse_color<vec<T, 4>> sparse_gather(sampler, float2, int2 = 0, component = component::x) const requires(a == access::sample);
     vec<T, 4> atomic_load(uint2) const requires(a == access::read_write);
     TEXTURE_ATOMICS(uint2)
+    TEXTURE_ATOMIC(fetch_add, int2, int2)
     bool atomic_compare_exchange_weak(uint2, vec<T, 4> *, vec<T, 4>) const requires(a == access::read_write && sizeof(T) == 4);
     void atomic_min(uint2, ulong4) const requires(a == access::read_write && sizeof(T) == 8);
     void atomic_max(uint2, ulong4) const requires(a == access::read_write && sizeof(T) == 8);

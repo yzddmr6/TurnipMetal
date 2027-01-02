@@ -31,12 +31,12 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 7 | 22 | 2 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **All** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **All** | **102** | **8** | **19** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -162,7 +162,6 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Tensors | 🟡 | Tensors of more than one plane are refused. | | `tensors.bytes`, `tensors.types`, `tensors.shader`, `tensors.sliced`, `tensors.of-a-pointer`, `tensors.copied`, `tensors.refused` |
 | Acquire and release memory ordering atomics | 🔵 | Checked by the compiler's tests, not on the device. | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | A shader that uses them does not compile. | | |
-| Integer coordinate offsets for texture reads and atomics | 🔵 | Reads are checked with offsets, atomic operations are not. | | |
 | Generic address space | ⬜ | Not written yet. | | |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`, `msaa.depth-and-stencil-resolve` |
@@ -185,6 +184,7 @@ The family is the first Apple GPU that has the feature. These are the features o
 | Color attachment mapping | ✅ | | | `metal4.color-attachment-map`, `tile.color-attachment-map` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
+| Integer coordinate offsets for texture reads and atomics | ✅ | | | `texture.atomic-offsets` |
 
 ### Apple 8
 

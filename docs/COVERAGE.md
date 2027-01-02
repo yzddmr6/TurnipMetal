@@ -31,12 +31,12 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Apple 4 | 11 | 0 | 1 | 0 | 0 | 0 |
 | Apple 5 | 6 | 0 | 3 | 0 | 0 | 0 |
 | Apple 6 | 11 | 1 | 6 | 2 | 0 | 0 |
-| Apple 7 | 21 | 3 | 2 | 2 | 0 | 0 |
+| Apple 7 | 22 | 2 | 2 | 2 | 0 | 0 |
 | Apple 8 | 4 | 0 | 1 | 1 | 0 | 0 |
 | Apple 9 | 6 | 1 | 1 | 3 | 0 | 1 |
 | Apple 10 | 3 | 1 | 1 | 2 | 0 | 0 |
 | Apple 11 | 0 | 0 | 0 | 2 | 2 | 0 |
-| **合计** | **101** | **9** | **19** | **13** | **2** | **3** |
+| **合计** | **102** | **8** | **19** | **13** | **2** | **3** |
 
 ### Apple 2
 
@@ -162,7 +162,6 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Tensors | 🟡 | 不支持多平面的张量。 | | `tensors.bytes`、`tensors.types`、`tensors.shader`、`tensors.sliced`、`tensors.of-a-pointer`、`tensors.copied`、`tensors.refused` |
 | Acquire and release memory ordering atomics | 🔵 | 只有编译器测试，没有真机用例。 | | |
 | 2 x 1 and 1 x 2 block texture reads | ⬜ | 用到它的着色器不能编译。 | | |
-| Integer coordinate offsets for texture reads and atomics | 🔵 | 核对过带偏移的读取，没有核对原子操作。 | | |
 | Generic address space | ⬜ | 还没有写。 | | |
 | Border color | ✅ | | | `sampler.address-modes-and-filters` |
 | Layered rendering to multisample textures | ✅ | | | `tile.samples-and-layers`、`msaa.depth-and-stencil-resolve` |
@@ -185,6 +184,7 @@ Apple 的 [Metal 功能表](https://developer.apple.com/metal/Metal-Feature-Set-
 | Color attachment mapping | ✅ | | | `metal4.color-attachment-map`、`tile.color-attachment-map` |
 | Performance counter heaps | ✅ | | | `metal4.timestamps` |
 | Clamp to edge behavior for texture reads | ✅ | | | `texture.read-to-the-edge` |
+| Integer coordinate offsets for texture reads and atomics | ✅ | | | `texture.atomic-offsets` |
 
 ### Apple 8
 

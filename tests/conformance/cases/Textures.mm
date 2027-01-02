@@ -971,6 +971,32 @@ kernel void run(texture2d<uint, access::read_write> sums [[texture(0)]], device 
     for (uint32_t i = 0; i < width; i++) expect(got[i] == wanted[i], @"sum %u is %u, not %u", i, got[i], wanted[i]);
 }
 
+CASE("texture.atomic-offsets") {
+    constexpr uint32_t width = 8, height = 8;
+    MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatR32Uint, width, height, MTLTextureUsageShaderRead | MTLTextureUsageShaderAtomic);
+    id<MTLTexture> sums = texture(descriptor);
+    std::vector<uint32_t> initial(width * height, 0);
+    fill(sums, initial.data(), 4);
+    dispatch(kernel(@R"metal(
+kernel void run(texture2d<uint, access::read_write> sums [[texture(0)]], uint2 at [[thread_position_in_grid]]) {
+    // Base coordinate shifted by (+1, +1) and compensated with offset int2(-1, -1).
+    int2 base = int2(at.x + 1, at.y + 1);
+    sums.atomic_fetch_add(base, int2(-1, -1), uint4(at.y * 8 + at.x + 1, 0, 0, 0));
+    if (at.x > 0 && at.x < 7)
+        sums.atomic_fetch_add(int2(int(at.x) - 1, int(at.y)), int2(1, 0), uint4(1u << (at.x + 8), 0, 0, 0));
+}
+)metal"), MTLSizeMake(width, height, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setTexture:sums atIndex:0];
+    });
+    const std::vector<uint32_t> got = read<uint32_t>(sums);
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++) {
+            uint32_t want = y * 8 + x + 1;
+            if (x > 0 && x < 7) want |= 1u << (x + 8);
+            expect(got[y * width + x] == want, @"texel (%u, %u) is %#x, not %#x", x, y, got[y * width + x], want);
+        }
+}
+
 // The texels are those of RG32Uint, which this GPU compresses for everybody else.
 CASE("texture.atomics-of-64-bits") {
     constexpr uint32_t width = 200, height = 90, texels = width * height, threads = 4 * texels;

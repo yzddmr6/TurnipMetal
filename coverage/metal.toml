@@ -141,7 +141,7 @@ apple7 = [
   { name = "Acquire and release memory ordering atomics", status = "untested", en = "Checked by the compiler's tests, not on the device.", zh = "只有编译器测试，没有真机用例。" },
   { name = "2 x 1 and 1 x 2 block texture reads", status = "missing", en = "A shader that uses them does not compile.", zh = "用到它的着色器不能编译。" },
   { name = "Clamp to edge behavior for texture reads", status = "tested", cases = ["texture.read-to-the-edge"] },
-  { name = "Integer coordinate offsets for texture reads and atomics", status = "untested", en = "Reads are checked with offsets, atomic operations are not.", zh = "核对过带偏移的读取，没有核对原子操作。" },
+  { name = "Integer coordinate offsets for texture reads and atomics", status = "tested", cases = ["texture.atomic-offsets"] },
   { name = "Generic address space", status = "missing", en = "Not written yet.", zh = "还没有写。" },
 ]
 
